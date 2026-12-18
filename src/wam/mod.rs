@@ -1,0 +1,547 @@
+//! MeTTa on WAM-Core with MORK space storage.
+mod lower;
+mod mork_space;
+
+use std::collections::HashMap;
+use std::fmt;
+
+use wam_core::{LeafAnswer, Machine, MachineBuilder, Term};
+
+use crate::atom::Numeric;
+use crate::parser::{Expr, TopForm, parse_forms};
+use lower::{DEC, Lowerer, STR, canonical_decimal, conjunction};
+use mork_space::MorkHooks;
+
+/// Error from loading or evaluating MeTTa on the WAM.
+#[derive(Debug)]
+pub struct WamError(pub String);
+
+impl fmt::Display for WamError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for WamError {}
+
+impl From<String> for WamError {
+    fn from(s: String) -> Self {
+        Self(s)
+    }
+}
+
+/// A MeTTa program running on an embedded WAM-Core machine.
+pub struct Wam {
+    machine: Machine,
+    defs: HashMap<String, Vec<usize>>,
+    /// Names that run-time `add-atom` defines; top-level queries see them, loaded bodies do not.
+    dynamic: Vec<(String, usize)>,
+    queries: usize,
+    clp: bool,
+    sigs: lower::Sigs,
+}
+
+impl Wam {
+    /// Creates an empty WAM-backed MeTTa machine.
+    #[must_use]
+    pub fn new() -> Self {
+        let mut machine = MachineBuilder::default().build();
+        machine.set_space_hooks(MorkHooks::default());
+        // `append/3` and friends are used by lowered `collapse`.
+        for answer in machine.run_query("use_module(library(lists)).") {
+            drop(answer);
+        }
+        machine.consult_module_string("user", include_str!("prelude.pl"));
+        Self {
+            machine,
+            defs: HashMap::new(),
+            dynamic: Vec::new(),
+            queries: 0,
+            clp: false,
+            sigs: HashMap::new(),
+        }
+    }
+
+    /// Parses and compiles MeTTa `(= (f ..) body)` definitions onto the WAM.
+    ///
+    /// # Errors
+    /// Returns a `WamError` if parsing, lowering, or Prolog compilation fails.
+    pub fn load(&mut self, src: &str) -> Result<(), WamError> {
+        if src.contains("#+") && !self.clp {
+            self.clp = true;
+            for answer in self.machine.run_query("use_module(library(clpz)).") {
+                drop(answer);
+            }
+        }
+        let forms = parse_forms(src)?;
+        for form in &forms {
+            if let TopForm::Definition(Expr::List(p)) = form
+                && let [Expr::Symbol(c), Expr::Symbol(name), Expr::List(t)] = &p[..]
+                && c == ":"
+                && let [Expr::Symbol(arrow), params @ .., _] = &t[..]
+                && arrow == "->"
+            {
+                let q = params
+                    .iter()
+                    .map(|a| matches!(a, Expr::Symbol(s) if s == "Atom" || s == "Expression"))
+                    .collect();
+                self.sigs.entry(name.clone()).or_insert(q);
+            }
+        }
+        let defs: Vec<Expr> = forms
+            .iter()
+            .filter_map(|form| match form {
+                TopForm::Definition(e) if is_equation(e) => Some(e.clone()),
+                _ => None,
+            })
+            .collect();
+
+        // Names that `add-atom` or `remove-atom` touch on `&self` become dynamic rules.
+        let mut dynamic: Vec<(String, usize)> = Vec::new();
+        for form in &forms {
+            let (TopForm::Runnable(e) | TopForm::Definition(e)) = form;
+            collect_dynamic(e, &mut dynamic);
+        }
+        for k in &dynamic {
+            if !self.dynamic.contains(k) {
+                self.dynamic.push(k.clone());
+            }
+        }
+        let is_dynamic = |e: &Expr| equation_key(e).is_some_and(|k| dynamic.contains(&k));
+        let (dyn_defs, defs): (Vec<Expr>, Vec<Expr>) =
+            defs.into_iter().partition(|e| is_dynamic(e));
+
+        for def in &dyn_defs {
+            if let Some((name, n)) = equation_key(def) {
+                let e = self.defs.entry(name).or_default();
+                if !e.contains(&n) {
+                    e.push(n);
+                }
+            }
+        }
+        for def in &defs {
+            if let Expr::List(parts) = def
+                && let [Expr::Symbol(eq), Expr::List(head), _] = &parts[..]
+                && eq == "="
+                && let Some(Expr::Symbol(name)) = head.first()
+            {
+                let n = head.len() - 1;
+                let e = self.defs.entry(name.clone()).or_default();
+                if !e.contains(&n) {
+                    e.push(n);
+                }
+            }
+        }
+
+        // Top-level atoms that are not equations are facts of `&self`.
+        let mut asserts = Vec::new();
+        for form in &forms {
+            if let TopForm::Definition(e) = form
+                && !is_equation(e)
+            {
+                let mut lowerer = Lowerer::new(&self.defs).with_sigs(&self.sigs);
+                let term = lowerer.fact(e)?;
+                asserts.append(&mut lowerer.take_deferred());
+                asserts.push(Term::Compound("space_put_".into(), vec![Term::Atom("&self".into()), term]));
+            }
+        }
+
+        // A call that passes a symbol for an `Atom`-typed argument specializes the function:
+        // `(: f_Spec_[g] sig)` is added for each signature of `f`.
+        let mut spec = Vec::new();
+        for form in &forms {
+            if let TopForm::Runnable(e) = form {
+                collect_specializations(e, &self.sigs, &forms, &mut spec);
+            }
+        }
+        for fact in &spec {
+            let mut lowerer = Lowerer::new(&self.defs).with_sigs(&self.sigs);
+            let term = lowerer.fact(fact)?;
+            asserts.append(&mut lowerer.take_deferred());
+            asserts.push(Term::Compound("space_put_".into(), vec![Term::Atom("&self".into()), term]));
+        }
+
+        // A `match &self (= ..)` query reads equations as data: expose them as facts.
+        let mut wants_eqs = false;
+        for form in &forms {
+            let (TopForm::Runnable(e) | TopForm::Definition(e)) = form;
+            wants_eqs |= matches_equations(e);
+        }
+        if wants_eqs {
+            for def in &defs {
+                let mut lowerer = Lowerer::new(&self.defs).with_sigs(&self.sigs);
+                let term = lowerer.fact(def)?;
+                asserts.append(&mut lowerer.take_deferred());
+                asserts.push(Term::Compound("space_put_".into(), vec![Term::Atom("&self".into()), term]));
+            }
+        }
+
+        for def in &dyn_defs {
+            let mut lowerer = Lowerer::new(&self.defs).with_sigs(&self.sigs);
+            let term = lowerer.fact(def)?;
+            asserts.append(&mut lowerer.take_deferred());
+            asserts.push(Term::Compound(
+                "space_add_".into(),
+                vec![Term::Atom("&self".into()), term, Term::Var("_".into())],
+            ));
+        }
+
+        let mut rules = Vec::with_capacity(defs.len());
+        let mut aux: Vec<Term> = Vec::new();
+        for def in &defs {
+            let mut lowerer = Lowerer::new(&self.defs).with_sigs(&self.sigs);
+            rules.push(lowerer.rule(def)?);
+            aux.append(&mut lowerer.take_aux());
+            let mut num = Lowerer::new(&self.defs).with_sigs(&self.sigs);
+            if let Some(r) = num.rule_num(def)? {
+                rules.push(r);
+                aux.append(&mut num.take_aux());
+            }
+        }
+        // A user `match-types/4` adds to the standard library one: `Atom` matches any type.
+        // Pushed into `rules` before the stable sort so it stays next to the user clauses.
+        if self.defs.get("match-types").is_some_and(|a| a.contains(&4)) {
+            let v = |n: &str| Term::Var(n.into());
+            let args = vec![v("A"), v("B"), v("T"), v("E"), v("O")];
+            rules.push((
+                "match-types".to_string(),
+                Term::Compound(
+                    ":-".into(),
+                    vec![
+                        Term::Compound("match-types".into(), args.clone()),
+                        Term::Compound("std_match_types_".into(), args),
+                    ],
+                ),
+            ));
+        }
+        rules.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut clauses: Vec<Term> = rules.into_iter().map(|(_, c)| c).collect();
+        clauses.append(&mut aux);
+        for (name, n) in &dynamic {
+            let vars: Vec<Term> = (0..*n).map(|i| Term::Var(format!("A{i}"))).collect();
+            let mut head = vars.clone();
+            head.push(Term::Var("Out".into()));
+            clauses.push(Term::Compound(
+                ":-".into(),
+                vec![
+                    Term::Compound(name.clone(), head),
+                    Term::Compound(
+                        "dyn_apply_".into(),
+                        vec![
+                            Term::Atom(name.clone()),
+                            Term::List(vars),
+                            Term::Var("Out".into()),
+                        ],
+                    ),
+                ],
+            ));
+        }
+        if std::env::var_os("MORK_WAM_DUMP").is_some() {
+            for c in &clauses {
+                eprintln!("{c:?}");
+            }
+        }
+        self.machine.add_clauses(clauses)?;
+        if !asserts.is_empty() {
+            self.queries += 1;
+            let name = format!("$q{}", self.queries);
+            self.machine.add_clauses(vec![Term::Compound(
+                ":-".into(),
+                vec![Term::Atom(name.clone()), conjunction(asserts)],
+            )])?;
+            for item in self.machine.run_query(format!("'{name}'.")) {
+                run_query_item_to_result(item)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Evaluates a MeTTa expression on the WAM and returns all solution expressions.
+    ///
+    /// # Errors
+    /// Returns a `WamError` if lowering, compiling, or running the query fails.
+    pub fn eval(&mut self, e: &Expr) -> Result<Vec<Expr>, WamError> {
+        self.queries += 1;
+        let name = format!("$q{}", self.queries);
+        let res = Term::Var("Res".into());
+        let mut all = self.defs.clone();
+        for (name, n) in &self.dynamic {
+            let e = all.entry(name.clone()).or_default();
+            if !e.contains(n) {
+                e.push(*n);
+            }
+        }
+        let mut lowerer = Lowerer::new(&all).with_sigs(&self.sigs);
+        let mut goals = Vec::new();
+        lowerer.body(e, &res, &mut goals)?;
+
+        let clause = Term::Compound(
+            ":-".into(),
+            vec![Term::Compound(name.clone(), vec![res]), conjunction(goals)],
+        );
+        let mut cl = lowerer.take_aux();
+        cl.push(clause);
+        self.machine.add_clauses(cl)?;
+
+        let query = format!("'{name}'(Res).");
+        let mut results = Vec::new();
+        for item in self.machine.run_query(&query) {
+            match item {
+                Ok(LeafAnswer::LeafAnswer { bindings, .. }) => {
+                    let term = bindings
+                        .get("Res")
+                        .ok_or_else(|| WamError("Res unbound".into()))?;
+                    results.push(back(term)?);
+                }
+                Ok(LeafAnswer::True) => return Err(WamError("Res unbound".into())),
+                Ok(LeafAnswer::False) => {}
+                Ok(LeafAnswer::Exception(Term::Compound(name, args)))
+                    if name == "$space_error" =>
+                {
+                    if let [Term::Atom(message)] = args.as_slice() {
+                        return Err(WamError(message.clone()));
+                    }
+                    return Err(WamError(format!("{name}({args:?})")));
+                }
+                Ok(LeafAnswer::Exception(t)) => return Err(WamError(format!("{t:?}"))),
+                Err(e) => return Err(WamError(format!("{e:?}"))),
+            }
+        }
+        Ok(results)
+    }
+}
+
+impl Default for Wam {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Converts a single `run_query` result into a `WamError` when appropriate.
+/// Silent successes (`True`, `False`, `LeafAnswer`) return `Ok(())`.
+/// `$space_error` exceptions are unwrapped identically to `Wam::eval`.
+/// Other exceptions and `Err` results are reported as `WamError`.
+fn run_query_item_to_result<E: std::fmt::Debug>(
+    item: Result<LeafAnswer, E>,
+) -> Result<(), WamError> {
+    match item {
+        Ok(LeafAnswer::True) | Ok(LeafAnswer::False) | Ok(LeafAnswer::LeafAnswer { .. }) => Ok(()),
+        Ok(LeafAnswer::Exception(Term::Compound(name, args)))
+            if name == "$space_error" =>
+        {
+            if let [Term::Atom(message)] = args.as_slice() {
+                Err(WamError(message.clone()))
+            } else {
+                Err(WamError(format!("{name}({args:?})")))
+            }
+        }
+        Ok(LeafAnswer::Exception(t)) => Err(WamError(format!("{t:?}"))),
+        Err(e) => Err(WamError(format!("{e:?}"))),
+    }
+}
+
+fn back(t: &Term) -> Result<Expr, WamError> {
+    match t {
+        Term::Atom(s) if s == "[]" => Ok(Expr::List(Vec::new().into())),
+        Term::Atom(s) => Ok(Expr::Symbol(s.clone())),
+        Term::Float(f) => {
+            let text = format!("{f:?}");
+            text.parse::<dashu::Decimal>()
+                .map(|d| Expr::Number(Numeric::Dec(d)))
+                .map_err(|_| WamError(format!("bad float {text}")))
+        }
+        Term::Integer(i) => Ok(Expr::Number(Numeric::Int(i.clone()))),
+        Term::Compound(h, args) if h == STR => match &args[..] {
+            [Term::Atom(s)] => Ok(Expr::Str(s.clone())),
+            _ => Err(WamError("malformed string term".into())),
+        },
+        Term::Compound(h, args) if h == DEC => match &args[..] {
+            [Term::Atom(text)] if !text.contains('_') => text
+                .parse::<dashu::Decimal>()
+                .map(|d| Expr::Number(Numeric::Dec(d)))
+                .map_err(|_| WamError(format!("malformed decimal term: {text}"))),
+            _ => Err(WamError("malformed decimal term".into())),
+        },
+        Term::List(items) => {
+            let items = items.iter().map(back).collect::<Result<Vec<_>, _>>()?;
+            Ok(Expr::List(items.into()))
+        }
+        Term::Compound(h, args) => {
+            let mut items = Vec::with_capacity(1 + args.len());
+            items.push(Expr::Symbol(h.clone()));
+            for arg in args {
+                items.push(back(arg)?);
+            }
+            Ok(Expr::List(items.into()))
+        }
+        // A list of one-character atoms comes back as a Prolog string.
+        Term::String(s) => Ok(Expr::List(
+            s.chars()
+                .map(|c| Expr::Symbol(c.to_string()))
+                .collect::<Vec<_>>()
+                .into(),
+        )),
+        Term::Var(_) => Ok(Expr::Symbol("$_".into())),
+        other => Err(WamError(format!("unsupported answer term {other:?}"))),
+    }
+}
+
+/// `(name, arity)` of an equation `(= (name args..) _)` with a symbol head.
+fn equation_key(e: &Expr) -> Option<(String, usize)> {
+    if let Expr::List(parts) = e
+        && let [Expr::Symbol(eq), Expr::List(head), _] = &parts[..]
+        && eq == "="
+        && let Some(Expr::Symbol(name)) = head.first()
+    {
+        return Some((name.clone(), head.len() - 1));
+    }
+    None
+}
+
+/// True if `e` contains `(match &self (= ..) ..)`.
+fn matches_equations(e: &Expr) -> bool {
+    let Expr::List(items) = e else { return false };
+    if let [Expr::Symbol(m), Expr::Symbol(sp), Expr::List(pat), ..] = &items[..]
+        && m == "match"
+        && sp == "&self"
+        && matches!(pat.first(), Some(Expr::Symbol(eq)) if eq == "=")
+    {
+        return true;
+    }
+    items.iter().any(matches_equations)
+}
+
+/// Finds `(add-atom|remove-atom &self (= (f ..) _))` anywhere inside `e`.
+fn collect_dynamic(e: &Expr, out: &mut Vec<(String, usize)>) {
+    if let Expr::List(items) = e {
+        if let [Expr::Symbol(op), Expr::Symbol(sp), eq] = &items[..]
+            && (op == "add-atom" || op == "remove-atom")
+            && sp == "&self"
+            && let Some(k) = equation_key(eq)
+            && !out.contains(&k)
+        {
+            out.push(k);
+        }
+        for i in items.iter() {
+            collect_dynamic(i, out);
+        }
+    }
+}
+
+/// True for `(= ..)` forms. Other top-level forms (types, facts) are handled by later tickets.
+fn is_equation(e: &Expr) -> bool {
+    matches!(e, Expr::List(p) if matches!(p.first(), Some(Expr::Symbol(s)) if s == "="))
+}
+
+/// Prints an expression the way the VM backend does (`True` prints as `true`).
+#[must_use]
+pub fn show(e: &Expr) -> String {
+    match e {
+        Expr::Symbol(s) => s.as_str().into(),
+        Expr::Number(n) => n.to_string(),
+        Expr::Str(s) => format!("\"{s}\""),
+        Expr::List(items) => {
+            let inner: Vec<String> = items.iter().map(show).collect();
+            format!("({})", inner.join(" "))
+        }
+    }
+}
+
+/// Loads all definitions of `src`, runs each `!` form, returns one printed line per runnable: `[r1, r2]`.
+///
+/// # Errors
+/// Returns the first parse, lowering or evaluation error.
+pub fn run_source(src: &str) -> Result<Vec<String>, WamError> {
+    let forms = crate::parser::parse_forms(src)?;
+    let mut wam = Wam::new();
+    wam.load(src)?;
+    let mut lines = Vec::new();
+    for form in &forms {
+        if let crate::parser::TopForm::Runnable(e) = form {
+            let results = wam.eval(e)?;
+            let items: Vec<String> = results.iter().map(show).collect();
+            lines.push(format!("[{}]", items.join(", ")));
+        }
+    }
+    Ok(lines)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_query_item_to_result_ignores_successes() {
+        assert!(run_query_item_to_result::<String>(Ok(LeafAnswer::True)).is_ok());
+        assert!(run_query_item_to_result::<String>(Ok(LeafAnswer::False)).is_ok());
+    }
+
+    #[test]
+    fn run_query_item_to_result_space_error_extracts_message() {
+        let err = run_query_item_to_result::<String>(Ok(LeafAnswer::Exception(Term::Compound(
+            "$space_error".into(),
+            vec![Term::Atom("bad space".into())],
+        ))))
+        .unwrap_err();
+        assert_eq!(err.0, "bad space");
+    }
+
+    #[test]
+    fn run_query_item_to_result_space_error_compound_message() {
+        let err = run_query_item_to_result::<String>(Ok(LeafAnswer::Exception(Term::Compound(
+            "$space_error".into(),
+            vec![Term::Atom("x".into()), Term::Atom("y".into())],
+        ))))
+        .unwrap_err();
+        assert_eq!(err.0, "$space_error([Atom(\"x\"), Atom(\"y\")])");
+    }
+
+    #[test]
+    fn run_query_item_to_result_other_exception() {
+        let err = run_query_item_to_result::<String>(Ok(LeafAnswer::Exception(Term::Compound(
+            "other_error".into(),
+            vec![],
+        ))))
+        .unwrap_err();
+        assert_eq!(err.0, "Compound(\"other_error\", [])");
+    }
+
+    #[test]
+    fn run_query_item_to_result_err() {
+        let err = run_query_item_to_result::<String>(Err("query failed".into()))
+            .unwrap_err();
+        assert_eq!(err.0, "\"query failed\"");
+    }
+}
+
+/// Finds calls `(f .. sym ..)` where `sym` fills an `Atom`-typed slot of `f`, and builds the
+/// `(: f_Spec_[sym] sig)` facts for every declared signature of `f`.
+fn collect_specializations(e: &Expr, sigs: &lower::Sigs, forms: &[TopForm], out: &mut Vec<Expr>) {
+    let Expr::List(items) = e else { return };
+    if let Some((Expr::Symbol(f), args)) = items.split_first()
+        && let Some(q) = sigs.get(f)
+    {
+        for (a, &quoted) in args.iter().zip(q) {
+            if let (true, Expr::Symbol(sym)) = (quoted, a) {
+                for form in forms {
+                    if let TopForm::Definition(Expr::List(p)) = form
+                        && let [Expr::Symbol(c), Expr::Symbol(n), sig] = &p[..]
+                        && c == ":"
+                        && n == f
+                    {
+                        let name = Expr::Symbol(format!("{f}_Spec_[{sym}]"));
+                        let fact =
+                            Expr::List(vec![Expr::Symbol(":".into()), name, sig.clone()].into());
+                        if !out.contains(&fact) {
+                            out.push(fact);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for i in items.iter() {
+        collect_specializations(i, sigs, forms, out);
+    }
+}

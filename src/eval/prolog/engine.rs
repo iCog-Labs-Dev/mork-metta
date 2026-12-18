@@ -1,9 +1,9 @@
-use std::ptr;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
 use crate::eval::prolog::error::PrologError;
 use crate::eval::prolog::ffi::{Api, PL_ENGINE_MAIN, PL_engine_t};
 use crate::eval::prolog::ops;
+use std::ptr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub const MAX_IDLE_ENGINES: usize = 8;
 
@@ -15,10 +15,15 @@ pub struct EngineManager {
 
 pub fn manager() -> Result<&'static Arc<EngineManager>, PrologError> {
     static MANAGER: OnceLock<Result<Arc<EngineManager>, PrologError>> = OnceLock::new();
-    MANAGER.get_or_init(|| EngineManager::new().and_then(|manager| {
-        ops::init_support(&manager)?;
-        Ok(manager)
-    })).as_ref().map_err(Clone::clone)
+    MANAGER
+        .get_or_init(|| {
+            EngineManager::new().and_then(|manager| {
+                ops::init_support(&manager)?;
+                Ok(manager)
+            })
+        })
+        .as_ref()
+        .map_err(Clone::clone)
 }
 
 pub fn with_engine<R>(engine: PL_engine_t, f: impl FnOnce(&Api) -> R) -> Result<R, PrologError> {
@@ -30,10 +35,16 @@ pub fn with_engine<R>(engine: PL_engine_t, f: impl FnOnce(&Api) -> R) -> Result<
     Ok(result)
 }
 impl EngineManager {
-    pub fn get() -> Result<Arc<EngineManager>, PrologError> { manager().map(Arc::clone) }
+    pub fn get() -> Result<Arc<EngineManager>, PrologError> {
+        manager().map(Arc::clone)
+    }
     fn new() -> Result<Arc<Self>, PrologError> {
         with_engine(PL_ENGINE_MAIN, set_table_shared)?;
-        Ok(Arc::new(EngineManager { main_lock: Mutex::new(()), idle: Mutex::new(Vec::new()), checked_out: AtomicUsize::new(0) }))
+        Ok(Arc::new(EngineManager {
+            main_lock: Mutex::new(()),
+            idle: Mutex::new(Vec::new()),
+            checked_out: AtomicUsize::new(0),
+        }))
     }
     pub fn with_main<R>(&self, f: impl FnOnce(&Api) -> R) -> Result<R, PrologError> {
         let _guard = self.main_lock.lock().unwrap();
@@ -41,7 +52,11 @@ impl EngineManager {
     }
     fn create_engine(&self) -> Result<PL_engine_t, PrologError> {
         let engine = unsafe { Api::get()?.create_engine(ptr::null_mut()) };
-        if engine == 0 { return Err(PrologError::Internal("PL_create_engine returned NULL".into())); }
+        if engine == 0 {
+            return Err(PrologError::Internal(
+                "PL_create_engine returned NULL".into(),
+            ));
+        }
         with_engine(engine, set_table_shared)?;
         Ok(engine)
     }
@@ -51,22 +66,38 @@ impl EngineManager {
             None => self.create_engine()?,
         };
         self.checked_out.fetch_add(1, Ordering::Relaxed);
-        Ok(PooledEngine { manager: Arc::clone(self), engine: Some(engine) })
+        Ok(PooledEngine {
+            manager: Arc::clone(self),
+            engine: Some(engine),
+        })
     }
     fn return_engine(&self, engine: PL_engine_t) {
         self.checked_out.fetch_sub(1, Ordering::Relaxed);
         let mut idle = self.idle.lock().unwrap();
-        if idle.len() < MAX_IDLE_ENGINES { idle.push(engine); }
-        else if let Ok(api) = Api::get() { unsafe { api.destroy_engine(engine) }; }
+        if idle.len() < MAX_IDLE_ENGINES {
+            idle.push(engine);
+        } else if let Ok(api) = Api::get() {
+            unsafe { api.destroy_engine(engine) };
+        }
     }
-    pub fn checked_out_count(&self) -> usize { self.checked_out.load(Ordering::Relaxed) }
-    pub fn idle_count(&self) -> usize { self.idle.lock().unwrap().len() }
+    pub fn checked_out_count(&self) -> usize {
+        self.checked_out.load(Ordering::Relaxed)
+    }
+    pub fn idle_count(&self) -> usize {
+        self.idle.lock().unwrap().len()
+    }
 }
 fn set_table_shared(api: &Api) {
     unsafe {
         let goal = api.new_term_ref();
-        api.chars_to_term(b"set_prolog_flag(table_shared, true)\0".as_ptr() as *const _, goal);
-        api.call(goal, api.new_module(api.new_atom(b"user\0".as_ptr() as *const _)));
+        api.chars_to_term(
+            b"set_prolog_flag(table_shared, true)\0".as_ptr() as *const _,
+            goal,
+        );
+        api.call(
+            goal,
+            api.new_module(api.new_atom(b"user\0".as_ptr() as *const _)),
+        );
     }
 }
 pub struct PooledEngine {
@@ -74,13 +105,19 @@ pub struct PooledEngine {
     engine: Option<PL_engine_t>,
 }
 impl PooledEngine {
-    pub fn engine(&self) -> PL_engine_t { self.engine.unwrap() }
+    pub fn engine(&self) -> PL_engine_t {
+        self.engine.unwrap()
+    }
     pub fn return_early(mut self) {
-        if let Some(engine) = self.engine.take() { self.manager.return_engine(engine); }
+        if let Some(engine) = self.engine.take() {
+            self.manager.return_engine(engine);
+        }
     }
 }
 impl Drop for PooledEngine {
     fn drop(&mut self) {
-        if let Some(engine) = self.engine.take() { self.manager.return_engine(engine); }
+        if let Some(engine) = self.engine.take() {
+            self.manager.return_engine(engine);
+        }
     }
 }

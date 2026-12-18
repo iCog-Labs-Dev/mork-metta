@@ -1,4 +1,6 @@
 use crate::atom::Atom;
+#[cfg(feature = "prolog-bridge")]
+use crate::eval::prolog::builtins::try_resolve_imported_prolog_function;
 use crate::eval::shared::{closure::lazy_user_arg_mask, fresh::contains_fresh_vars};
 use crate::parser::Expr;
 use crate::space::{MorkSpace, Space};
@@ -20,8 +22,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// - `FunctionKind::Native` requires `Send + Sync` on the function pointer so that
 ///   native closures registered at startup are safe to call from worker threads.
 use std::sync::{Arc, Mutex, RwLock};
-#[cfg(feature = "prolog-bridge")]
-use crate::eval::prolog::builtins::try_resolve_imported_prolog_function;
 
 /// An iterator over nondeterministic results from evaluation.
 ///
@@ -295,8 +295,15 @@ impl FnTable {
 
         #[cfg(feature = "prolog-bridge")]
         let res = res.or_else(|| {
-            if !try_resolve_imported_prolog_function(self, name, arity) { return None; }
-            self.map.read().unwrap().get(name).and_then(|inner| inner.get(&arity)).cloned()
+            if !try_resolve_imported_prolog_function(self, name, arity) {
+                return None;
+            }
+            self.map
+                .read()
+                .unwrap()
+                .get(name)
+                .and_then(|inner| inner.get(&arity))
+                .cloned()
         });
         CACHE.with(|c| {
             let mut cache = c.borrow_mut();

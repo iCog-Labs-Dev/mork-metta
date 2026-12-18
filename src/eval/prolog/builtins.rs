@@ -12,17 +12,29 @@ pub fn register_prolog_builtins(funcs: &FnTable) {
             });
         };
     }
-    native!("Predicate", |args, _| Ok(NDet::single(Atom::expr(vec![Atom::sym("Predicate"), args[0].clone()]))));
+    native!("Predicate", |args, _| Ok(NDet::single(Atom::expr(vec![
+        Atom::sym("Predicate"),
+        args[0].clone()
+    ]))));
     native!("callPredicate", |args, _| {
-        Ok(match ops::call_predicate_goal(&args[0]).map_err(|e| e.to_string())?.len() {
-            0 => NDet::empty(),
-            1 => NDet::single(Atom::sym("True")),
-            n => NDet::stream((0..n).map(|_| Atom::sym("True"))),
-        })
+        Ok(
+            match ops::call_predicate_goal(&args[0])
+                .map_err(|e| e.to_string())?
+                .len()
+            {
+                0 => NDet::empty(),
+                1 => NDet::single(Atom::sym("True")),
+                n => NDet::stream((0..n).map(|_| Atom::sym("True"))),
+            },
+        )
     });
     native!("succeedsPredicate", |args, _| {
         let solutions = ops::call_predicate_goal(&args[0]).map_err(|e| e.to_string())?;
-        Ok(NDet::single(Atom::sym(if solutions.is_empty() { "False" } else { "True" })))
+        Ok(NDet::single(Atom::sym(if solutions.is_empty() {
+            "False"
+        } else {
+            "True"
+        })))
     });
     native!("assertzPredicate", |args, _| {
         ops::assertz_clause(&args[0]).map_err(|e| e.to_string())?;
@@ -30,11 +42,19 @@ pub fn register_prolog_builtins(funcs: &FnTable) {
     });
     native!("retractPredicate", |args, _| {
         let removed = ops::retract_clause(&args[0]).map_err(|e| e.to_string())?;
-        Ok(NDet::single(Atom::sym(if removed { "True" } else { "False" })))
+        Ok(NDet::single(Atom::sym(if removed {
+            "True"
+        } else {
+            "False"
+        })))
     });
     native!("import_prolog_function", |args, funcs_ref| {
         let name_str = name_arg(&args[0], "import_prolog_function")?;
-        funcs_ref.imported_prolog_funcs.write().unwrap().insert(name_str.clone());
+        funcs_ref
+            .imported_prolog_funcs
+            .write()
+            .unwrap()
+            .insert(name_str.clone());
         if let Ok(arities) = ops::current_arities(&name_str) {
             for arity in arities.into_iter().filter(|&a| a >= 1) {
                 register_imported_prolog_function(funcs_ref, &name_str, (arity - 1) as u8);
@@ -43,7 +63,11 @@ pub fn register_prolog_builtins(funcs: &FnTable) {
         Ok(NDet::single(Atom::sym("True")))
     });
     native!("add-translator-rule!", |args, funcs_ref| {
-        funcs_ref.translator_rules.write().unwrap().insert(name_arg(&args[0], "add-translator-rule!")?);
+        funcs_ref
+            .translator_rules
+            .write()
+            .unwrap()
+            .insert(name_arg(&args[0], "add-translator-rule!")?);
         funcs_ref.invalidate_caches();
         Ok(NDet::single(Atom::sym("True")))
     });
@@ -72,8 +96,12 @@ pub fn register_imported_prolog_function(funcs: &FnTable, functor: &str, arity: 
     funcs.invalidate_caches();
 }
 pub fn try_resolve_imported_prolog_function(funcs: &FnTable, name: &str, arity: u8) -> bool {
-    if !funcs.imported_prolog_funcs.read().unwrap().contains(name) { return false; }
-    if !ops::current_arities(name).is_ok_and(|a| a.contains(&(arity as usize + 1))) { return false; }
+    if !funcs.imported_prolog_funcs.read().unwrap().contains(name) {
+        return false;
+    }
+    if !ops::current_arities(name).is_ok_and(|a| a.contains(&(arity as usize + 1))) {
+        return false;
+    }
     register_imported_prolog_function(funcs, name, arity);
     true
 }

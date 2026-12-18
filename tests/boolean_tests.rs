@@ -183,8 +183,14 @@ fn and_not() {
 fn or_of_and() {
     let mut rt = Runtime::new();
     // Pattern: (or (and X Y) (and W Z)) — moses/neighborhood-sampling
-    assert_eq!(run(&mut rt, "!(or (and True False) (and False True))"), "false");
-    assert_eq!(run(&mut rt, "!(or (and True True) (and False True))"), "true");
+    assert_eq!(
+        run(&mut rt, "!(or (and True False) (and False True))"),
+        "false"
+    );
+    assert_eq!(
+        run(&mut rt, "!(or (and True True) (and False True))"),
+        "true"
+    );
 }
 
 #[test]
@@ -227,14 +233,8 @@ fn complex_boolean_expression() {
     let mut rt = Runtime::new();
     // Pattern from metta-moses expand-deme:
     // (and (>= $val $low) (<= $val $high))
-    assert_eq!(
-        run(&mut rt, "!(and (>= 5 0) (<= 5 10))"),
-        "true"
-    );
-    assert_eq!(
-        run(&mut rt, "!(and (>= 5 0) (<= 5 3))"),
-        "false"
-    );
+    assert_eq!(run(&mut rt, "!(and (>= 5 0) (<= 5 10))"), "true");
+    assert_eq!(run(&mut rt, "!(and (>= 5 0) (<= 5 3))"), "false");
 }
 
 #[test]
@@ -343,7 +343,10 @@ fn and_extra_args() {
     let mut rt = Runtime::new();
     // Runtime has and/2. Arity 3: no matching clause, data-list eval → (and true true true)
     // Arity 1: < registered arity, partial application → (partial and (true))
-    assert_eq!(run(&mut rt, "!(and True True True)"), "(and true true true)");
+    assert_eq!(
+        run(&mut rt, "!(and True True True)"),
+        "(and true true true)"
+    );
     assert_eq!(run(&mut rt, "!(and True)"), "(partial and (true))");
 }
 

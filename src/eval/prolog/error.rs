@@ -1,6 +1,6 @@
+use crate::atom::Atom;
 use std::ffi::NulError;
 use thiserror::Error;
-use crate::atom::Atom;
 
 #[derive(Debug, Clone, Error)]
 pub enum PrologError {
@@ -17,7 +17,9 @@ pub enum PrologError {
 }
 
 impl From<NulError> for PrologError {
-    fn from(e: NulError) -> Self { PrologError::Conversion(e.to_string()) }
+    fn from(e: NulError) -> Self {
+        PrologError::Conversion(e.to_string())
+    }
 }
 
 impl PrologError {

@@ -63,6 +63,15 @@ impl Expr {
                 let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
                 format!("\"{}\"", escaped)
             }
+            Expr::Number(Numeric::Dec(d)) => {
+                // Keep a decimal point so the text parses back as a decimal.
+                let s = d.to_string();
+                if s.contains(['.', 'e', 'E']) {
+                    s
+                } else {
+                    format!("{s}.0")
+                }
+            }
             Expr::Number(n) => n.to_string(),
             Expr::List(items) => {
                 let inner: Vec<String> = items.iter().map(|e| e.to_string()).collect();

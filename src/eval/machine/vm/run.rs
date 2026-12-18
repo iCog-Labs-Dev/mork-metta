@@ -3,6 +3,8 @@ use super::state::{CallFrame, CallFrameKind, VMState};
 use crate::atom::{Atom, ClosureData, expr_data};
 use crate::builtins::boolean::bool_atom;
 use crate::env::Env;
+#[cfg(feature = "prolog-bridge")]
+use crate::eval::prolog::ops::{consult_file, eval_translate_predicate_atom, sync_space};
 use crate::eval::{
     forms::{
         control::is_truthy,
@@ -26,10 +28,6 @@ use crate::eval::{
 };
 use crate::func::{FnTable, FunctionKind};
 use crate::parser::{Expr, atom_to_expr, expr_to_atom};
-#[cfg(feature = "prolog-bridge")]
-use crate::eval::prolog::ops::{consult_file, eval_translate_predicate_atom, sync_space};
-#[cfg(feature = "prolog-bridge")]
-use std::sync::atomic::{AtomicU64, Ordering};
 use crate::profile::ProfileGuard;
 use crate::space::{
     MatchResult,
@@ -41,6 +39,8 @@ use crate::space::{
 };
 use rayon::prelude::*;
 use std::sync::Arc;
+#[cfg(feature = "prolog-bridge")]
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use std::cell::Cell;
 use std::cell::RefCell;
@@ -59,34 +59,70 @@ thread_local! {
     static VM_DEPTH: Cell<u32> = Cell::new(0);
 }
 
-fn resolve_import_file(path: &str, ext: &str, import_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+fn resolve_import_file(
+    path: &str,
+    ext: &str,
+    import_dir: &std::path::Path,
+) -> Option<std::path::PathBuf> {
     let direct = std::path::Path::new(path);
-    if direct.exists() { return Some(direct.to_path_buf()); }
+    if direct.exists() {
+        return Some(direct.to_path_buf());
+    }
     let with_ext = format!("{path}.{ext}");
-    [std::path::PathBuf::from(&with_ext), import_dir.join(path), import_dir.join(&with_ext)]
-        .into_iter().find(|p| p.exists())
+    [
+        std::path::PathBuf::from(&with_ext),
+        import_dir.join(path),
+        import_dir.join(&with_ext),
+    ]
+    .into_iter()
+    .find(|p| p.exists())
 }
 pub(super) fn import_search_dirs(import_dir: &std::path::Path) -> [std::path::PathBuf; 5] {
-    [std::path::PathBuf::from("."), import_dir.to_path_buf(), std::path::PathBuf::from("lib"), import_dir.join("../lib"), import_dir.join("lib")]
+    [
+        std::path::PathBuf::from("."),
+        import_dir.to_path_buf(),
+        std::path::PathBuf::from("lib"),
+        import_dir.join("../lib"),
+        import_dir.join("lib"),
+    ]
 }
-fn resolve_in_bases(path: &str, ext: &str, import_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+fn resolve_in_bases(
+    path: &str,
+    ext: &str,
+    import_dir: &std::path::Path,
+) -> Option<std::path::PathBuf> {
     let with_ext = format!("{path}.{ext}");
     import_search_dirs(import_dir).iter().find_map(|b| {
         let c = b.join(path);
-        if c.exists() { return Some(c); }
+        if c.exists() {
+            return Some(c);
+        }
         let c = b.join(&with_ext);
         if c.exists() { Some(c) } else { None }
     })
 }
 pub(super) fn probe_library_import(path: &str, import_dir: &std::path::Path) -> Opcode {
     let dirs = import_search_dirs(import_dir);
-    if dirs.iter().any(|d| d.join(format!("{path}.metta")).exists()) { return Opcode::ImportFile { path: path.to_string() }; }
+    if dirs
+        .iter()
+        .any(|d| d.join(format!("{path}.metta")).exists())
+    {
+        return Opcode::ImportFile {
+            path: path.to_string(),
+        };
+    }
     let (pl, py) = (format!("{path}.pl"), format!("{path}.py"));
     for d in dirs {
-        if d.join(&pl).exists() { return Opcode::PrologImport { path: pl }; }
-        if d.join(&py).exists() { return Opcode::PythonImport { path: py }; }
+        if d.join(&pl).exists() {
+            return Opcode::PrologImport { path: pl };
+        }
+        if d.join(&py).exists() {
+            return Opcode::PythonImport { path: py };
+        }
     }
-    Opcode::ImportFile { path: path.to_string() }
+    Opcode::ImportFile {
+        path: path.to_string(),
+    }
 }
 #[cfg(feature = "prolog-bridge")]
 fn consult_prolog_import(resolved: &std::path::Path) -> Result<(), String> {
@@ -2277,9 +2313,14 @@ fn run_vm_inner(
                     // reuse existing apply.rs Frame::PythonImport logic directly
                     let _space_rs = state.stack.pop(); // space-ref consumed but unused for Python
                     let import_dir = funcs.import_dir.lock().unwrap().clone();
-                    let resolved = resolve_import_file(&path, "py", &import_dir).ok_or_else(|| {
-                        format!("import!: cannot find Python file '{}' (searched CWD and '{}')", path, import_dir.display())
-                    })?;
+                    let resolved =
+                        resolve_import_file(&path, "py", &import_dir).ok_or_else(|| {
+                            format!(
+                                "import!: cannot find Python file '{}' (searched CWD and '{}')",
+                                path,
+                                import_dir.display()
+                            )
+                        })?;
                     eval_py_import_library(&resolved)?;
                     state.stack.push(plain(vec![Atom::sym("true")]));
                     state.ip += 1;
@@ -2287,34 +2328,60 @@ fn run_vm_inner(
                 Opcode::PrologImport { path } => {
                     let _space_rs = state.stack.pop();
                     let import_dir = funcs.import_dir.lock().unwrap().clone();
-                    let resolved = resolve_import_file(&path, "pl", &import_dir).ok_or_else(|| {
-                        format!("import!: cannot find Prolog file '{}' (searched CWD and '{}')", path, import_dir.display())
-                    })?;
+                    let resolved =
+                        resolve_import_file(&path, "pl", &import_dir).ok_or_else(|| {
+                            format!(
+                                "import!: cannot find Prolog file '{}' (searched CWD and '{}')",
+                                path,
+                                import_dir.display()
+                            )
+                        })?;
                     consult_prolog_import(&resolved)?;
                     state.stack.push(plain(vec![Atom::sym("true")]));
                     state.ip += 1;
                 }
-                Opcode::TranslatePredicate { head, nargs, free_vars_map: _ } => {
+                Opcode::TranslatePredicate {
+                    head,
+                    nargs,
+                    free_vars_map: _,
+                } => {
                     #[cfg(feature = "prolog-bridge")]
                     {
                         let head_atom = expr_to_atom(head);
                         let mut arg_sets: Vec<ResultSet> = (0..*nargs)
-                            .map(|_| state.stack.pop().ok_or("VM stack underflow on TranslatePredicate arg"))
+                            .map(|_| {
+                                state
+                                    .stack
+                                    .pop()
+                                    .ok_or("VM stack underflow on TranslatePredicate arg")
+                            })
                             .collect::<Result<_, _>>()?;
                         arg_sets.reverse();
                         let mut results: ResultSet = Vec::new();
                         for (combo, combo_env) in threaded_combinations(&arg_sets) {
                             let mut goal_items = vec![head_atom.clone()];
-                            for arg in &combo { goal_items.push(subst_atom(arg, &combo_env)); }
+                            for arg in &combo {
+                                goal_items.push(subst_atom(arg, &combo_env));
+                            }
                             let goal_atom = Atom::Expr(expr_data(goal_items));
                             sync_space_if_needed(&goal_atom, funcs);
-                            results.extend(eval_translate_predicate_atom(&goal_atom, &base_env, &state.free_vars_map, &state.free_vars_bindings).map_err(|e| e.to_string())?);
+                            results.extend(
+                                eval_translate_predicate_atom(
+                                    &goal_atom,
+                                    &base_env,
+                                    &state.free_vars_map,
+                                    &state.free_vars_bindings,
+                                )
+                                .map_err(|e| e.to_string())?,
+                            );
                         }
                         state.stack.push(results);
                         state.ip += 1;
                     }
                     #[cfg(not(feature = "prolog-bridge"))]
-                    { return Err("prolog-bridge feature not enabled".into()); }
+                    {
+                        return Err("prolog-bridge feature not enabled".into());
+                    }
                 }
                 Opcode::PyCall { expr } => {
                     // Direct VM opcode for py-call — bypasses dispatch.rs entirely.
@@ -2378,21 +2445,43 @@ fn run_vm_inner(
                     if is_py {
                         let import_dir = funcs.import_dir.lock().unwrap().clone();
                         let resolved = resolve_import_file(path.as_ref(), "py", &import_dir)
-                            .ok_or_else(|| format!("import!: cannot find Python file '{}' (searched CWD and '{}')", path, import_dir.display()))?;
+                            .ok_or_else(|| {
+                                format!(
+                                    "import!: cannot find Python file '{}' (searched CWD and '{}')",
+                                    path,
+                                    import_dir.display()
+                                )
+                            })?;
                         eval_py_import_library(&resolved)?;
                         state.stack.push(plain(vec![Atom::sym("true")]));
                     } else if is_pl {
                         let import_dir = funcs.import_dir.lock().unwrap().clone();
                         let resolved = resolve_in_bases(path.as_ref(), "pl", &import_dir)
-                            .ok_or_else(|| format!("import!: cannot find Prolog file '{}' (searched CWD and '{}')", path, import_dir.display()))?;
+                            .ok_or_else(|| {
+                                format!(
+                                    "import!: cannot find Prolog file '{}' (searched CWD and '{}')",
+                                    path,
+                                    import_dir.display()
+                                )
+                            })?;
                         consult_prolog_import(&resolved)?;
                         state.stack.push(plain(vec![Atom::sym("true")]));
                     } else {
                         let import_dir = funcs.import_dir.lock().unwrap().clone();
-                        let resolved = resolve_import_path(path.as_ref(), &import_dir)
-                            .ok_or_else(|| format!("import!: cannot find '{}' (searched CWD and '{}')", path, import_dir.display()))?;
-                        let new_dir = resolved.parent().unwrap_or(std::path::Path::new(".")).to_path_buf();
-                        let prev_dir = std::mem::replace(&mut *funcs.import_dir.lock().unwrap(), new_dir);
+                        let resolved =
+                            resolve_import_path(path.as_ref(), &import_dir).ok_or_else(|| {
+                                format!(
+                                    "import!: cannot find '{}' (searched CWD and '{}')",
+                                    path,
+                                    import_dir.display()
+                                )
+                            })?;
+                        let new_dir = resolved
+                            .parent()
+                            .unwrap_or(std::path::Path::new("."))
+                            .to_path_buf();
+                        let prev_dir =
+                            std::mem::replace(&mut *funcs.import_dir.lock().unwrap(), new_dir);
                         let atoms = load_metta_file(&resolved, &space_ref, &base_env, funcs)?;
                         *funcs.import_dir.lock().unwrap() = prev_dir;
                         state.stack.push(plain(atoms));
@@ -2851,11 +2940,17 @@ fn run_vm_inner(
                         results.extend(sub_results);
                     }
                     CallFrameKind::Case { results, .. } => {
-                        let merged: Vec<(Atom, Env)> = sub_results.into_iter().map(|(atom, env)| (atom, prepend_chain(env, &base_env))).collect();
+                        let merged: Vec<(Atom, Env)> = sub_results
+                            .into_iter()
+                            .map(|(atom, env)| (atom, prepend_chain(env, &base_env)))
+                            .collect();
                         results.extend(merged);
                     }
                     CallFrameKind::Call { results, .. } => {
-                        let merged: Vec<(Atom, Env)> = sub_results.into_iter().map(|(atom, env)| (atom, prepend_chain(env, &base_env))).collect();
+                        let merged: Vec<(Atom, Env)> = sub_results
+                            .into_iter()
+                            .map(|(atom, env)| (atom, prepend_chain(env, &base_env)))
+                            .collect();
                         results.extend(merged);
                     }
                     CallFrameKind::Eval { results, .. } => {
@@ -3286,8 +3381,14 @@ fn dispatch_call(
 
 /// Run the next iteration of the Let opcode in flat frame-based control flow.
 fn run_next_let_iteration(state: &mut VMState, funcs: &FnTable) -> Result<Option<Env>, String> {
-    let saved_base_env = state.frames.last().map(|f| f.saved_base_env.clone()).unwrap_or_else(Env::new);
-    let Some(frame) = state.frames.last_mut() else { return Ok(None); };
+    let saved_base_env = state
+        .frames
+        .last()
+        .map(|f| f.saved_base_env.clone())
+        .unwrap_or_else(Env::new);
+    let Some(frame) = state.frames.last_mut() else {
+        return Ok(None);
+    };
     let CallFrameKind::Let {
         value_rs,
         next_idx,
@@ -3297,7 +3398,8 @@ fn run_next_let_iteration(state: &mut VMState, funcs: &FnTable) -> Result<Option
         free_vars_map,
         body_code,
         results: _,
-    } = &mut frame.kind else {
+    } = &mut frame.kind
+    else {
         return Ok(None);
     };
 
@@ -3307,7 +3409,9 @@ fn run_next_let_iteration(state: &mut VMState, funcs: &FnTable) -> Result<Option
         *next_idx += 1;
         let mut seed_env = Env::new();
         for var in seed_vars.iter() {
-            if let Some(bound) = lookup(&saved_base_env, var) { seed_env = bind(&seed_env, var, bound); }
+            if let Some(bound) = lookup(&saved_base_env, var) {
+                seed_env = bind(&seed_env, var, bound);
+            }
         }
         if let Some(match_env) = try_match_one(pattern, value, &seed_env, funcs)? {
             let body_env = prepend_chain(match_env, value_env);

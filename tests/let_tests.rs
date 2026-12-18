@@ -79,10 +79,7 @@ fn let_body_uses_bound_var_twice() {
 fn let_destructure_decons_head() {
     let mut rt = Runtime::new();
     // PeTTa: (let ($h $t) (decons-atom (a b c)) $h) -> a
-    assert_eq!(
-        run(&mut rt, "!(let ($h $t) (decons-atom (a b c)) $h)"),
-        "a"
-    );
+    assert_eq!(run(&mut rt, "!(let ($h $t) (decons-atom (a b c)) $h)"), "a");
 }
 
 #[test]
@@ -99,10 +96,7 @@ fn let_destructure_decons_tail() {
 fn let_destructure_decons_single_tail_is_empty() {
     let mut rt = Runtime::new();
     // PeTTa: (let ($h $t) (decons-atom (x)) $t) -> ()
-    assert_eq!(
-        run(&mut rt, "!(let ($h $t) (decons-atom (x)) $t)"),
-        "()"
-    );
+    assert_eq!(run(&mut rt, "!(let ($h $t) (decons-atom (x)) $t)"), "()");
 }
 
 // ====================================================================
@@ -114,20 +108,14 @@ fn let_destructure_decons_single_tail_is_empty() {
 fn let_destructure_constructor() {
     let mut rt = Runtime::new();
     // PeTTa: (let (mkPair $a $b) (mkPair 1 2) $a) -> 1
-    assert_eq!(
-        run(&mut rt, "!(let (mkPair $a $b) (mkPair 1 2) $a)"),
-        "1"
-    );
+    assert_eq!(run(&mut rt, "!(let (mkPair $a $b) (mkPair 1 2) $a)"), "1");
 }
 
 #[test]
 fn let_destructure_constructor_second() {
     let mut rt = Runtime::new();
     // PeTTa: (let (mkPair $a $b) (mkPair 1 2) $b) -> 2
-    assert_eq!(
-        run(&mut rt, "!(let (mkPair $a $b) (mkPair 1 2) $b)"),
-        "2"
-    );
+    assert_eq!(run(&mut rt, "!(let (mkPair $a $b) (mkPair 1 2) $b)"), "2");
 }
 
 // ====================================================================
@@ -171,10 +159,7 @@ fn let_empty_pat_with_empty_value() {
 fn let_nested_sequential() {
     let mut rt = Runtime::new();
     // PeTTa: (let $x 10 (let $y 20 (+ $x $y))) -> 30
-    assert_eq!(
-        run(&mut rt, "!(let $x 10 (let $y 20 (+ $x $y)))"),
-        "30"
-    );
+    assert_eq!(run(&mut rt, "!(let $x 10 (let $y 20 (+ $x $y)))"), "30");
 }
 
 #[test]
@@ -196,10 +181,7 @@ fn let_nested_inner_binding_as_value() {
 fn let_with_if_big() {
     let mut rt = Runtime::new();
     // PeTTa: (let $x 10 (if (> $x 5) big small)) -> big
-    assert_eq!(
-        run(&mut rt, "!(let $x 10 (if (> $x 5) big small))"),
-        "big"
-    );
+    assert_eq!(run(&mut rt, "!(let $x 10 (if (> $x 5) big small))"), "big");
 }
 
 #[test]
@@ -220,10 +202,7 @@ fn let_with_if_empty_check() {
 fn let_with_car_atom() {
     let mut rt = Runtime::new();
     // PeTTa: (let $result (car-atom (x y)) $result) -> x
-    assert_eq!(
-        run(&mut rt, "!(let $result (car-atom (x y)) $result)"),
-        "x"
-    );
+    assert_eq!(run(&mut rt, "!(let $result (car-atom (x y)) $result)"), "x");
 }
 
 // ====================================================================

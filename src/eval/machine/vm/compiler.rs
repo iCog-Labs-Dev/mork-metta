@@ -323,7 +323,11 @@ impl VMCompiler {
                             };
                             let mut pattern_vars = Vec::new();
                             collect_pattern_vars(&items[1], &mut pattern_vars);
-                            let seed_vars: Vec<String> = pattern_vars.iter().filter(|v| self.locals.contains(v)).cloned().collect();
+                            let seed_vars: Vec<String> = pattern_vars
+                                .iter()
+                                .filter(|v| self.locals.contains(v))
+                                .cloned()
+                                .collect();
                             body_comp.locals.extend(pattern_vars.clone());
 
                             let mut body_code = Vec::new();
@@ -689,7 +693,8 @@ impl VMCompiler {
                         "import!" if items.len() == 3 => {
                             // path is always a compile-time literal; compile space-ref arg only
                             // Performance: avoids a full CEK round-trip just to eval &self
-                            if let Some(opcode) = resolve_import_opcode(&items[2], current_funcs()) {
+                            if let Some(opcode) = resolve_import_opcode(&items[2], current_funcs())
+                            {
                                 self.compile(&items[1], code, false)?; // evaluate space-ref
                                 code.push(opcode);
                                 return Ok(());
@@ -808,16 +813,24 @@ impl VMCompiler {
                             let mut goal_vars = Vec::new();
                             collect_pattern_vars(&items[1], &mut goal_vars);
                             for v in &goal_vars {
-                                if !self.locals.contains(v) && !self.free_vars.contains(v) { self.free_vars.push(v.clone()); }
+                                if !self.locals.contains(v) && !self.free_vars.contains(v) {
+                                    self.free_vars.push(v.clone());
+                                }
                             }
                             let (head, nargs) = match &items[1] {
                                 Expr::List(g) if !g.is_empty() => {
-                                    for arg in &g[1..] { self.compile(arg, code, false)?; }
+                                    for arg in &g[1..] {
+                                        self.compile(arg, code, false)?;
+                                    }
                                     (g[0].clone(), (g.len() - 1) as u8)
                                 }
                                 other => (other.clone(), 0),
                             };
-                            code.push(Opcode::TranslatePredicate { head, nargs, free_vars_map: Arc::from(self.free_vars.clone()) });
+                            code.push(Opcode::TranslatePredicate {
+                                head,
+                                nargs,
+                                free_vars_map: Arc::from(self.free_vars.clone()),
+                            });
                             return Ok(());
                         }
                         _ => {}
@@ -933,7 +946,11 @@ impl VMCompiler {
         };
         let mut pattern_vars = Vec::new();
         collect_pattern_vars(pattern, &mut pattern_vars);
-        let seed_vars: Vec<String> = pattern_vars.iter().filter(|v| self.locals.contains(v)).cloned().collect();
+        let seed_vars: Vec<String> = pattern_vars
+            .iter()
+            .filter(|v| self.locals.contains(v))
+            .cloned()
+            .collect();
         body_comp.locals.extend(pattern_vars.clone());
 
         let mut body_code = Vec::new();
@@ -1006,33 +1023,40 @@ fn collect_quote_vars(
         _ => {}
     }
 }
-fn match_expr_pattern(
-    pattern: &Expr,
-    arg: &Expr,
-    subst: &mut HashMap<String, Expr>,
-) -> bool {
+fn match_expr_pattern(pattern: &Expr, arg: &Expr, subst: &mut HashMap<String, Expr>) -> bool {
     match (pattern, arg) {
         (Expr::Symbol(s), _) if s.starts_with('$') => {
-            if let Some(existing) = subst.get(s) { existing == arg } else { subst.insert(s.clone(), arg.clone()); true }
+            if let Some(existing) = subst.get(s) {
+                existing == arg
+            } else {
+                subst.insert(s.clone(), arg.clone());
+                true
+            }
         }
         (Expr::Symbol(s1), Expr::Symbol(s2)) => s1 == s2,
         (Expr::Str(s1), Expr::Str(s2)) => s1 == s2,
         (Expr::Number(n1), Expr::Number(n2)) => n1 == n2,
         (Expr::List(p_items), Expr::List(a_items)) => {
-            p_items.len() == a_items.len() && p_items.iter().zip(a_items.iter()).all(|(p, a)| match_expr_pattern(p, a, subst))
+            p_items.len() == a_items.len()
+                && p_items
+                    .iter()
+                    .zip(a_items.iter())
+                    .all(|(p, a)| match_expr_pattern(p, a, subst))
         }
         _ => false,
     }
 }
-fn subst_expr_template(
-    template: &Expr,
-    subst: &HashMap<String, Expr>,
-) -> Expr {
+fn subst_expr_template(template: &Expr, subst: &HashMap<String, Expr>) -> Expr {
     match template {
-        Expr::Symbol(s) if s.starts_with('$') => subst.get(s).cloned().unwrap_or_else(|| template.clone()),
-        Expr::List(items) => {
-            Expr::List(items.iter().map(|item| subst_expr_template(item, subst)).collect())
+        Expr::Symbol(s) if s.starts_with('$') => {
+            subst.get(s).cloned().unwrap_or_else(|| template.clone())
         }
+        Expr::List(items) => Expr::List(
+            items
+                .iter()
+                .map(|item| subst_expr_template(item, subst))
+                .collect(),
+        ),
         _ => template.clone(),
     }
 }
@@ -1053,7 +1077,10 @@ fn try_expand_translator_rule(head: &str, args: &[Expr], funcs: &FnTable) -> Opt
 
     clauses.iter().find_map(|(patterns, body)| {
         let mut subst = HashMap::new();
-        let matched = patterns.iter().zip(args).all(|(p, a)| match_expr_pattern(p, a, &mut subst));
+        let matched = patterns
+            .iter()
+            .zip(args)
+            .all(|(p, a)| match_expr_pattern(p, a, &mut subst));
         if matched {
             Some(subst_expr_template(unquote_template(body), &subst))
         } else {
@@ -1064,14 +1091,22 @@ fn try_expand_translator_rule(head: &str, args: &[Expr], funcs: &FnTable) -> Opt
 
 fn resolve_path_opcode(path: &str, is_library: bool, funcs: Option<&FnTable>) -> Opcode {
     if path.ends_with(".py") {
-        Opcode::PythonImport { path: path.to_string() }
+        Opcode::PythonImport {
+            path: path.to_string(),
+        }
     } else if path.ends_with(".pl") {
-        Opcode::PrologImport { path: path.to_string() }
+        Opcode::PrologImport {
+            path: path.to_string(),
+        }
     } else if is_library {
-        let import_dir = funcs.map(|f| f.import_dir.lock().unwrap().clone()).unwrap_or_default();
+        let import_dir = funcs
+            .map(|f| f.import_dir.lock().unwrap().clone())
+            .unwrap_or_default();
         super::run::probe_library_import(path, &import_dir)
     } else {
-        Opcode::ImportFile { path: path.to_string() }
+        Opcode::ImportFile {
+            path: path.to_string(),
+        }
     }
 }
 

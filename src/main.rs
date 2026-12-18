@@ -17,6 +17,26 @@ fn main() {
         .cloned()
         .expect("usage: mork-metta <file.metta>");
 
+    #[cfg(feature = "wam")]
+    if args.iter().any(|a| a == "--wam") {
+        let src = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        });
+        match mork_metta::wam::run_source(&src) {
+            Ok(lines) => {
+                for l in lines {
+                    println!("{l}");
+                }
+                return;
+            }
+            Err(e) => {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     // The default CEK engine reifies the evaluation stack onto the heap, so
     // MeTTa recursion depth no longer consumes the native call stack — the 32MB
     // per-thread workaround (which zeroed ~384MB of rayon worker stacks at

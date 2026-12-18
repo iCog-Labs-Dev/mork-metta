@@ -1,25 +1,43 @@
+use crate::eval::prolog::error::PrologError;
+use dlopen2::wrapper::{Container, WrapperApi};
 use std::env;
 use std::ffi::{CString, c_char, c_int, c_uint, c_void};
 use std::path::Path;
 use std::process::Command;
 use std::ptr;
 use std::sync::OnceLock;
-use dlopen2::wrapper::{Container, WrapperApi};
-use crate::eval::prolog::error::PrologError;
 #[allow(non_camel_case_types)]
-pub type PL_engine_t = usize; pub type fid_t = usize; pub type term_t = usize; pub type atom_t = usize; pub type functor_t = usize;
+pub type PL_engine_t = usize;
+pub type fid_t = usize;
+pub type term_t = usize;
+pub type atom_t = usize;
+pub type functor_t = usize;
 #[allow(non_camel_case_types)]
-pub type module_t = usize; pub type predicate_t = usize; pub type record_t = usize; pub type qid_t = usize;
+pub type module_t = usize;
+pub type predicate_t = usize;
+pub type record_t = usize;
+pub type qid_t = usize;
 pub const PL_ENGINE_MAIN: PL_engine_t = 1;
 pub const PL_ENGINE_NONE: PL_engine_t = 0;
-pub const PL_Q_NORMAL: c_int = 0x0002; pub const PL_Q_NODEBUG: c_int = 0x0004;
-pub const PL_Q_CATCH_EXCEPTION: c_int = 0x0008; pub const PL_Q_EXT_STATUS: c_int = 0x0040;
-pub const PL_S_TRUE: c_int = 1; pub const PL_S_LAST: c_int = 2; pub const PL_S_EXCEPTION: c_int = -1;
-pub const PL_VARIABLE: c_int = 1; pub const PL_ATOM: c_int = 2; pub const PL_INTEGER: c_int = 3;
-pub const PL_FLOAT: c_int = 5; pub const PL_STRING: c_int = 6; pub const PL_TERM: c_int = 7;
-pub const PL_NIL: c_int = 8; pub const PL_LIST_PAIR: c_int = 10;
-pub const CVT_ATOM: c_uint = 0x0001; pub const CVT_STRING: c_uint = 0x0002;
-pub const CVT_INTEGER: c_uint = 0x0008; pub const CVT_WRITE: c_uint = 0x0080;
+pub const PL_Q_NORMAL: c_int = 0x0002;
+pub const PL_Q_NODEBUG: c_int = 0x0004;
+pub const PL_Q_CATCH_EXCEPTION: c_int = 0x0008;
+pub const PL_Q_EXT_STATUS: c_int = 0x0040;
+pub const PL_S_TRUE: c_int = 1;
+pub const PL_S_LAST: c_int = 2;
+pub const PL_S_EXCEPTION: c_int = -1;
+pub const PL_VARIABLE: c_int = 1;
+pub const PL_ATOM: c_int = 2;
+pub const PL_INTEGER: c_int = 3;
+pub const PL_FLOAT: c_int = 5;
+pub const PL_STRING: c_int = 6;
+pub const PL_TERM: c_int = 7;
+pub const PL_NIL: c_int = 8;
+pub const PL_LIST_PAIR: c_int = 10;
+pub const CVT_ATOM: c_uint = 0x0001;
+pub const CVT_STRING: c_uint = 0x0002;
+pub const CVT_INTEGER: c_uint = 0x0008;
+pub const CVT_WRITE: c_uint = 0x0080;
 macro_rules! swipl {
     ($( $name:ident = $sym:literal ( $($arg:ident : $ty:ty),* ) -> $ret:ty; )*) => {
         #[derive(WrapperApi)]
@@ -55,15 +73,25 @@ swipl! {
 static CONTAINER: OnceLock<Result<Container<Api>, PrologError>> = OnceLock::new();
 impl Api {
     pub fn get() -> Result<&'static Api, PrologError> {
-        CONTAINER.get_or_init(Self::load).as_ref().map(|c| &**c).map_err(Clone::clone)
+        CONTAINER
+            .get_or_init(Self::load)
+            .as_ref()
+            .map(|c| &**c)
+            .map_err(Clone::clone)
     }
     fn load() -> Result<Container<Api>, PrologError> {
         unsafe {
-            if let Ok(base) = env::var("PLBASE") { env::set_var("SWI_HOME_DIR", &base); }
+            if let Ok(base) = env::var("PLBASE") {
+                env::set_var("SWI_HOME_DIR", &base);
+            }
             let path = Self::locate_library()?;
-            let container: Container<Api> = Container::load(&path)
-                .map_err(|e| PrologError::LibraryNotFound(format!("failed to load '{path}': {e}")))?;
-            let mut argv: Vec<*mut c_char> = ["swipl", "-q", "--nosignals"].iter().map(|a| CString::new(*a).unwrap().into_raw()).collect();
+            let container: Container<Api> = Container::load(&path).map_err(|e| {
+                PrologError::LibraryNotFound(format!("failed to load '{path}': {e}"))
+            })?;
+            let mut argv: Vec<*mut c_char> = ["swipl", "-q", "--nosignals"]
+                .iter()
+                .map(|a| CString::new(*a).unwrap().into_raw())
+                .collect();
             if let Ok(home) = env::var("SWI_HOME_DIR") {
                 argv.push(CString::new(format!("--home={home}")).unwrap().into_raw());
             }
@@ -74,38 +102,71 @@ impl Api {
                 drop(CString::from_raw(ptr));
             }
             if res == 0 {
-                return Err(PrologError::InitFailed("PL_initialise returned FALSE".into()));
+                return Err(PrologError::InitFailed(
+                    "PL_initialise returned FALSE".into(),
+                ));
             }
             container.set_engine(PL_ENGINE_NONE, ptr::null_mut());
             Ok(container)
         }
     }
     fn names() -> &'static [&'static str] {
-        &["libswipl.so.10", "libswipl.so.9", "libswipl.so.8", "libswipl.so", "libswipl.dylib"]
+        &[
+            "libswipl.so.10",
+            "libswipl.so.9",
+            "libswipl.so.8",
+            "libswipl.so",
+            "libswipl.dylib",
+        ]
     }
     fn locate_library() -> Result<String, PrologError> {
         if let Ok(path) = env::var("MORK_METTA_LIBSWIPL") {
-            if let Some(base) = Path::new(&path).parent().and_then(Path::parent).and_then(Path::parent) {
+            if let Some(base) = Path::new(&path)
+                .parent()
+                .and_then(Path::parent)
+                .and_then(Path::parent)
+            {
                 unsafe { env::set_var("PLBASE", base) };
             }
             return Ok(path);
         }
-        let home_bin = env::var("HOME").map(|h| format!("{h}/.local/bin/swipl")).unwrap_or_default();
+        let home_bin = env::var("HOME")
+            .map(|h| format!("{h}/.local/bin/swipl"))
+            .unwrap_or_default();
         for swipl_bin in ["swipl", &home_bin, "/usr/bin/swipl", "/usr/local/bin/swipl"] {
-            let Ok(output) = Command::new(swipl_bin).arg("--dump-runtime-variables").output()
-            else { continue };
-            if !output.status.success() { continue; }
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let var = |key: &str| stdout.lines().find_map(|l| {
-                l.trim().strip_prefix(key).map(|v| v.trim_matches(|c| c == '"' || c == ';' || c == '\'').trim().to_string())
-            });
-            if let Some(base) = var("PLBASE=") {
-                unsafe { env::set_var("SWI_HOME_DIR", &base); env::set_var("PLBASE", &base); }
+            let Ok(output) = Command::new(swipl_bin)
+                .arg("--dump-runtime-variables")
+                .output()
+            else {
+                continue;
+            };
+            if !output.status.success() {
+                continue;
             }
-            if let Some(lib) = var("PLLIBSWIPL=") { return Ok(lib); }
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let var = |key: &str| {
+                stdout.lines().find_map(|l| {
+                    l.trim().strip_prefix(key).map(|v| {
+                        v.trim_matches(|c| c == '"' || c == ';' || c == '\'')
+                            .trim()
+                            .to_string()
+                    })
+                })
+            };
+            if let Some(base) = var("PLBASE=") {
+                unsafe {
+                    env::set_var("SWI_HOME_DIR", &base);
+                    env::set_var("PLBASE", &base);
+                }
+            }
+            if let Some(lib) = var("PLLIBSWIPL=") {
+                return Ok(lib);
+            }
             if let Some(dir) = var("PLLIBDIR=") {
                 let cands = Self::names().iter().map(|n| format!("{dir}/{n}"));
-                return Self::first_existing(cands).ok_or_else(|| PrologError::LibraryNotFound(format!("could not locate libswipl in {dir}")));
+                return Self::first_existing(cands).ok_or_else(|| {
+                    PrologError::LibraryNotFound(format!("could not locate libswipl in {dir}"))
+                });
             }
         }
         let cands = Self::names().iter().map(|n| n.to_string());
@@ -116,8 +177,12 @@ impl Api {
     fn first_existing<I: Iterator<Item = String>>(candidates: I) -> Option<String> {
         let mut bare = None;
         for cand in candidates {
-            if Path::new(&cand).is_file() { return Some(cand); }
-            if !cand.contains('/') { bare = Some(cand); }
+            if Path::new(&cand).is_file() {
+                return Some(cand);
+            }
+            if !cand.contains('/') {
+                bare = Some(cand);
+            }
         }
         bare
     }

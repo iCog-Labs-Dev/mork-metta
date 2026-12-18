@@ -4,3 +4,20 @@
 *.pyc
 __pycache__/
 .python-version
+.venv-hyperon/
+
+# AI-agent / Claude working files (kept local, never committed)
+CLAUDE.md
+AGENTS.md
+GLOSSARY.md
+GLOSSARY-MAP.md
+docs/agents/
+docs/adr/
+.scratch/
+PLAN.md
+TASKS.md
+REVIEW.md
+TODOS.md
+plans/
+.claude/
+vendor/

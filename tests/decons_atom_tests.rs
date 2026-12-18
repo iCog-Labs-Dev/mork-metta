@@ -320,7 +320,8 @@ fn pattern_nested_decons_compare_heads() {
 #[test]
 fn pattern_recursive_length() {
     let mut rt = Runtime::new();
-    def(&mut rt,
+    def(
+        &mut rt,
         "(= (my-length $xs) (if (== $xs ()) 0
             (let ($h $t) (decons-atom $xs) (+ 1 (my-length $t)))))",
     );
@@ -331,7 +332,8 @@ fn pattern_recursive_length() {
 #[test]
 fn pattern_recursive_member() {
     let mut rt = Runtime::new();
-    def(&mut rt,
+    def(
+        &mut rt,
         "(= (my-member $x $xs) (if (== $xs ()) ()
             (let ($h $t) (decons-atom $xs)
                 (if (== $h $x) $h (my-member $x $t)))))",
@@ -344,7 +346,8 @@ fn pattern_recursive_member() {
 fn pattern_recursive_collect() {
     // general-helpers.metta exprToList pattern: collect elements into cons-list
     let mut rt = Runtime::new();
-    def(&mut rt,
+    def(
+        &mut rt,
         "(= (collect $xs) (if (== $xs ()) ()
             (let ($h $t) (decons-atom $xs) (cons-atom $h (collect $t)))))",
     );
@@ -355,7 +358,8 @@ fn pattern_recursive_collect() {
 #[test]
 fn pattern_recursive_sum() {
     let mut rt = Runtime::new();
-    def(&mut rt,
+    def(
+        &mut rt,
         "(= (sum-list $xs) (if (== $xs ()) 0
             (let ($h $t) (decons-atom $xs) (+ $h (sum-list $t)))))",
     );
@@ -496,7 +500,8 @@ fn pattern_decons_replace_head() {
 #[test]
 fn pattern_hamming_distance_full() {
     let mut rt = Runtime::new();
-    def(&mut rt,
+    def(
+        &mut rt,
         "(= (hamming $a $b) (if (== $a ())
             (if (== $b ()) 0 1)
             (if (== $b ()) 1
@@ -518,7 +523,8 @@ fn pattern_hamming_distance_full() {
 fn pattern_tree_walk_decons_leaves() {
     let mut rt = Runtime::new();
     // Walk a tree: if expression, decons & recurse; if leaf, return as singleton
-    def(&mut rt,
+    def(
+        &mut rt,
         "(= (leaves $x) (if (== $x ()) ()
             (if (== (get-metatype $x) Expression)
                 (let ($h $t) (decons-atom $x)
@@ -536,7 +542,8 @@ fn pattern_tree_walk_collect_atoms() {
     let mut rt = Runtime::new();
     // Proper tree walk: recurse on head AND tail via decons
     // Guard ensures we only decons expressions, collect non-expression leaves
-    def(&mut rt,
+    def(
+        &mut rt,
         "(= (collect-atoms $x) (if (== $x ()) ()
             (if (== (get-metatype $x) Expression)
                 (let ($h $t) (decons-atom $x)
@@ -559,7 +566,8 @@ fn pattern_tree_walk_collect_atoms() {
 #[test]
 fn pattern_lexicographic_compare_decons_both_lists() {
     let mut rt = Runtime::new();
-    def(&mut rt,
+    def(
+        &mut rt,
         "(= (lex< $a $b) (if (== $a ()) true
             (if (== $b ()) false
                 (let* ((($ha $ta) (decons-atom $a))
@@ -600,7 +608,8 @@ fn pattern_cscore_five_field_extraction() {
 #[test]
 fn pattern_decons_with_accumulator() {
     let mut rt = Runtime::new();
-    def(&mut rt,
+    def(
+        &mut rt,
         "(= (list-of $acc $xs) (if (== $xs ()) $acc
             (let ($h $t) (decons-atom $xs)
                 (list-of (cons-atom $h $acc) $t))))",

@@ -12,17 +12,19 @@ pub mod space;
 /// Public API for the mork-metta evaluator.
 pub mod symbol;
 pub mod trace;
+#[cfg(feature = "wam")]
+pub mod wam;
 
 use crate::atom::Atom;
 use crate::builtins::register_builtins;
 use crate::compile::compile_definition;
 use crate::env::Env;
+#[cfg(feature = "prolog-bridge")]
+use crate::eval::prolog::ffi::Api;
 use crate::eval::{io::load_metta_file, runtime::eval_with_state};
 use crate::func::FnTable;
 use crate::parser::{Expr, TopForm, expr_to_atom, parse_forms};
 use crate::space::Space;
-#[cfg(feature = "prolog-bridge")]
-use crate::eval::prolog::ffi::Api;
 
 #[cfg(feature = "prolog-bridge")]
 pub fn prolog_available() -> bool {
