@@ -412,6 +412,84 @@ hp_try_([p(T,G)|Ps], B, Done, Left) :-
     ;   Done = D1, Left = [p(T,G)|L1]
     ),
     hp_try_(Ps, B, D1, L1).
+prolog_strip_quote_(X, Y) :-
+    nonvar(X), X = ['quote', Inner], !,
+    prolog_strip_quote_(Inner, Y).
+prolog_strip_quote_(X, X).
+
+prolog_goal_term_(In, _, In) :- var(In), !.
+prolog_goal_term_(['Predicate', Inner], Ctx, Out) :- !,
+    prolog_strip_quote_(Inner, Raw),
+    prolog_goal_term_(Raw, Ctx, Out).
+prolog_goal_term_(['quote', Inner], Ctx, Out) :- !,
+    prolog_strip_quote_(Inner, Raw),
+    prolog_goal_term_(Raw, Ctx, Out).
+prolog_goal_term_(In, _, In) :-
+    atom(In), In \== [], !.
+prolog_goal_term_([Head|Args], Ctx, Out) :-
+    atom(Head), Head \== [], !,
+    prolog_compound_goal_(Head, Args, Ctx, Out).
+prolog_goal_term_(In, Ctx, _) :-
+    throw(error(type_error(callable, In), Ctx)).
+
+prolog_compound_goal_(':-', [H, B], Ctx, ':-'(PH, PB)) :- !,
+    prolog_goal_term_(H, Ctx, PH),
+    prolog_goal_term_(B, Ctx, PB).
+prolog_compound_goal_(':-', [B], Ctx, ':-'(PB)) :- !,
+    prolog_goal_term_(B, Ctx, PB).
+prolog_compound_goal_(not, [G], Ctx, '\\+'(PG)) :- !,
+    prolog_goal_term_(G, Ctx, PG).
+prolog_compound_goal_('\\+', [G], Ctx, '\\+'(PG)) :- !,
+    prolog_goal_term_(G, Ctx, PG).
+prolog_compound_goal_(once, [G], Ctx, once(PG)) :- !,
+    prolog_goal_term_(G, Ctx, PG).
+prolog_compound_goal_(ignore, [G], Ctx, ';'(('->'(PG, true)), true)) :- !,
+    prolog_goal_term_(G, Ctx, PG).
+prolog_compound_goal_(',', [G1, G2|Gs], Ctx, Out) :- !,
+    prolog_fold_goal_(',', [G1, G2|Gs], Ctx, Out).
+prolog_compound_goal_(';', [G1, G2|Gs], Ctx, Out) :- !,
+    prolog_fold_goal_(';', [G1, G2|Gs], Ctx, Out).
+prolog_compound_goal_('->', [C, T], Ctx, '->'(PC, PT)) :- !,
+    prolog_goal_term_(C, Ctx, PC),
+    prolog_goal_term_(T, Ctx, PT).
+prolog_compound_goal_('*->', [C, T], Ctx, Out) :- !,
+    prolog_goal_term_(C, Ctx, PC),
+    prolog_goal_term_(T, Ctx, PT),
+    Out =.. ['*->', PC, PT].
+prolog_compound_goal_(forall, [C, A], Ctx, '\\+'(','(PC, '\\+'(PA)))) :- !,
+    prolog_goal_term_(C, Ctx, PC),
+    prolog_goal_term_(A, Ctx, PA).
+% Scryer's consult lives in loader and takes an atom; MeTTa strings arrive as '$str'(Atom).
+prolog_compound_goal_(consult, [Path], _, loader:consult(Atom)) :-
+    normalize_name_arg_(Path, Atom), !.
+prolog_compound_goal_(use_module, [Path], _, loader:use_module(Atom)) :-
+    normalize_name_arg_(Path, Atom), !.
+prolog_compound_goal_(Head, [Tmpl, Goal, Bag], Ctx, Out) :-
+    ( Head == findall ; Head == bagof ; Head == setof ), !,
+    prolog_data_term_(Tmpl, Ctx, PTmpl),
+    prolog_goal_term_(Goal, Ctx, PGoal),
+    prolog_data_term_(Bag, Ctx, PBag),
+    Out =.. [Head, PTmpl, PGoal, PBag].
+prolog_compound_goal_(catch, [Goal, Ball, Rec], Ctx, catch(PGoal, PBall, PRec)) :- !,
+    prolog_goal_term_(Goal, Ctx, PGoal),
+    prolog_data_term_(Ball, Ctx, PBall),
+    prolog_goal_term_(Rec, Ctx, PRec).
+prolog_compound_goal_(':', [Mod, Goal], Ctx, ':'(Mod, PGoal)) :-
+    atom(Mod), !,
+    prolog_goal_term_(Goal, Ctx, PGoal).
+prolog_compound_goal_(call, [G], Ctx, call(PG)) :- !,
+    prolog_goal_term_(G, Ctx, PG).
+prolog_compound_goal_(Head, Args, Ctx, Out) :-
+    prolog_data_args_(Args, Ctx, PArgs),
+    Out =.. [Head|PArgs].
+
+prolog_fold_goal_(_, [G], Ctx, PG) :- !,
+    prolog_goal_term_(G, Ctx, PG).
+prolog_fold_goal_(Op, [G|Gs], Ctx, Out) :-
+    prolog_goal_term_(G, Ctx, PG),
+    prolog_fold_goal_(Op, Gs, Ctx, PRest),
+    Out =.. [Op, PG, PRest].
+
 prolog_data_args_([], _, []).
 prolog_data_args_([A|As], Ctx, [P|Ps]) :-
     prolog_data_term_(A, Ctx, P),
