@@ -168,6 +168,31 @@ const BUILTINS: &[(&str, Builtin)] = &[
     ("Empty", |l, h, r, o, g| l.b_empty(h, r, o, g)),
 ];
 
+/// Literal MeTTa `import!` targets handled during `Wam::load`.
+pub(super) enum MettaImportTarget {
+    Library(String),
+    File(String),
+}
+
+pub(super) fn parse_metta_import_target(target: &Expr) -> Option<MettaImportTarget> {
+    match target {
+        Expr::List(items) => match &items[..] {
+            [Expr::Symbol(h), Expr::Symbol(name)] if h == "library" && !name.starts_with('$') => {
+                Some(MettaImportTarget::Library(name.clone()))
+            }
+            [Expr::Symbol(h), Expr::Str(name)] if h == "library" => {
+                Some(MettaImportTarget::Library(name.clone()))
+            }
+            _ => None,
+        },
+        Expr::Symbol(path) if !path.starts_with('$') && path.ends_with(".metta") => {
+            Some(MettaImportTarget::File(path.clone()))
+        }
+        Expr::Str(path) if path.ends_with(".metta") => Some(MettaImportTarget::File(path.clone())),
+        _ => None,
+    }
+}
+
 impl<'d> Lowerer<'d> {
     /// Creates a lowerer that treats names in `defs` as function calls.
     #[must_use]
