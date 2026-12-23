@@ -12,6 +12,8 @@ use crate::parser::{Expr, TopForm, parse_forms};
 use lower::{DEC, Lowerer, STR, canonical_decimal, conjunction};
 use mork_space::MorkHooks;
 
+const HOST_ERROR: &str = "$host_error";
+
 /// Error from loading or evaluating MeTTa on the WAM.
 #[derive(Debug)]
 pub struct WamError(pub String);
@@ -297,12 +299,9 @@ impl Wam {
                 Ok(LeafAnswer::True) => return Err(WamError("Res unbound".into())),
                 Ok(LeafAnswer::False) => {}
                 Ok(LeafAnswer::Exception(Term::Compound(name, args)))
-                    if name == "$space_error" =>
+                    if name == "$space_error" || name == HOST_ERROR =>
                 {
-                    if let [Term::Atom(message)] = args.as_slice() {
-                        return Err(WamError(message.clone()));
-                    }
-                    return Err(WamError(format!("{name}({args:?})")));
+                    return Err(unwrap_host_error(&name, &args));
                 }
                 Ok(LeafAnswer::Exception(t)) => return Err(WamError(format!("{t:?}"))),
                 Err(e) => return Err(WamError(format!("{e:?}"))),
@@ -318,9 +317,17 @@ impl Default for Wam {
     }
 }
 
+fn unwrap_host_error(name: &str, args: &[Term]) -> WamError {
+    if let [Term::Atom(message)] = args {
+        WamError(message.clone())
+    } else {
+        WamError(format!("{name}({args:?})"))
+    }
+}
+
 /// Converts a single `run_query` result into a `WamError` when appropriate.
 /// Silent successes (`True`, `False`, `LeafAnswer`) return `Ok(())`.
-/// `$space_error` exceptions are unwrapped identically to `Wam::eval`.
+/// `$space_error` and `$host_error` exceptions are unwrapped identically to `Wam::eval`.
 /// Other exceptions and `Err` results are reported as `WamError`.
 fn run_query_item_to_result<E: std::fmt::Debug>(
     item: Result<LeafAnswer, E>,
@@ -328,13 +335,9 @@ fn run_query_item_to_result<E: std::fmt::Debug>(
     match item {
         Ok(LeafAnswer::True) | Ok(LeafAnswer::False) | Ok(LeafAnswer::LeafAnswer { .. }) => Ok(()),
         Ok(LeafAnswer::Exception(Term::Compound(name, args)))
-            if name == "$space_error" =>
+            if name == "$space_error" || name == HOST_ERROR =>
         {
-            if let [Term::Atom(message)] = args.as_slice() {
-                Err(WamError(message.clone()))
-            } else {
-                Err(WamError(format!("{name}({args:?})")))
-            }
+            Err(unwrap_host_error(&name, &args))
         }
         Ok(LeafAnswer::Exception(t)) => Err(WamError(format!("{t:?}"))),
         Err(e) => Err(WamError(format!("{e:?}"))),
