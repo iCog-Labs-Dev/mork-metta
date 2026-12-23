@@ -12,6 +12,8 @@ pub mod space;
 /// Public API for the mork-metta evaluator.
 pub mod symbol;
 pub mod trace;
+#[cfg(feature = "wam")]
+pub mod wam;
 
 use crate::atom::Atom;
 use crate::builtins::register_builtins;
