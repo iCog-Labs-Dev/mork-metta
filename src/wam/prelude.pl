@@ -130,3 +130,89 @@ max_atom_step_(X, A, M) :-
     ;   ( X > A -> M = X ; M = A )
     ).
 
+% ---- Runtime evaluator: expressions built at run time (higher-order calls, lambdas). ----
+% eval_p(+Expr, -Out): evaluate a MeTTa expression held as data.
+eval_p(E, O) :- var(E), !, O = E.
+eval_p([F|As], O) :- var(F), !, eval_args_(As, Vs), apply_p([F|Vs], O).
+eval_p([F|As], O) :- atom(F), rt_special_(F), !, rt_(F, As, O).
+eval_p([F|As], O) :- !, eval_args_([F|As], Vs), apply_p(Vs, O).
+eval_p(E, E).
+
+eval_args_(As, Vs) :- maplist(eval_p, As, Vs).
+
+% apply_p(+[Head|EvaluatedArgs], -Out): call Head on already evaluated arguments.
+apply_p([F|As], O) :- var(F), !, O = [F|As].
+apply_p([['|->',Ps,B]|As], O) :- !,
+    copy_term(['|->',Ps,B], ['|->',Ps1,B1]),
+    (   Ps1 = As -> eval_p(B1, O)
+    ;   length(Ps1, NP), length(As, NA), NA < NP -> O = [partial,['|->',Ps,B],As]
+    ;   O = [['|->',Ps,B]|As] ).
+apply_p([[partial,F,Bs]|As], O) :- !, append(Bs, As, All), apply_p([F|All], O).
+apply_p([[H|Bs]|As], O) :- atom(H), H \== partial, H \== '|->', ( rt_value_(H) ; current_predicate(H/_) ), !, append(Bs, As, All), apply_p([H|All], O).
+apply_p([F|As], O) :- atom(F), rt_value_(F), !, rt_(F, As, O).
+apply_p([F|As], O) :-
+    atom(F),
+    length(As, N), N1 is N + 1,
+    current_predicate(F/N1), !,
+    append(As, [O], Args), G =.. [F|Args], call(G).
+apply_p([F|As], [partial,F,As]) :-
+    atom(F), length(As, N), N1 is N + 1,
+    current_predicate(F/M), M > N1, !.
+apply_p(L, L).
+
+rt_special_(quote). rt_special_(if). rt_special_(let). rt_special_(chain).
+rt_special_(superpose). rt_special_(collapse). rt_special_(empty). rt_special_('|->').
+
+rt_value_('+'). rt_value_('-'). rt_value_('*'). rt_value_('/'). rt_value_('%').
+rt_value_('<'). rt_value_('>'). rt_value_('<='). rt_value_('>='). rt_value_('==').
+rt_value_(and). rt_value_(or). rt_value_(not). rt_value_(min). rt_value_(max).
+
+rt_(quote, [X], X).
+rt_(empty, _, _) :- fail.
+rt_('|->', [Ps,B], ['|->',Ps,B]).
+rt_(if, [C,T,E], O) :- eval_p(C, V), ( V == 'True' -> eval_p(T, O) ; eval_p(E, O) ).
+rt_(if, [C,T], O) :- eval_p(C, V), V == 'True', eval_p(T, O).
+rt_(let, [P,V,B], O) :- eval_p(V, X), metta_unify_(P, X), eval_p(B, O).
+rt_(chain, [V,P,B], O) :- eval_p(V, X), metta_unify_(P, X), eval_p(B, O).
+rt_(superpose, [L], O) :- eval_p(L, Vs), member(X, Vs), eval_p(X, O).
+rt_(collapse, [E], O) :- findall(X, eval_p(E, X), O).
+rt_('+', [A,B], O) :- num_val_(A, A1), num_val_(B, B1), O is A1 + B1.
+rt_('-', [A,B], O) :- num_val_(A, A1), num_val_(B, B1), O is A1 - B1.
+rt_('*', [A,B], O) :- num_val_(A, A1), num_val_(B, B1), O is A1 * B1.
+rt_('/', [A,B], O) :- num_val_(A, A1), num_val_(B, B1), O is A1 / B1.
+rt_('%', [A,B], O) :- num_val_(A, A1), num_val_(B, B1), O is A1 mod B1.
+rt_(min, [A,B], O) :- num_val_(A, A1), num_val_(B, B1), O is min(A1, B1).
+rt_(max, [A,B], O) :- num_val_(A, A1), num_val_(B, B1), O is max(A1, B1).
+rt_('<', [A,B], O) :- num_val_(A, A1), num_val_(B, B1), rt_bool_(A1 < B1, O).
+rt_('>', [A,B], O) :- num_val_(A, A1), num_val_(B, B1), rt_bool_(A1 > B1, O).
+rt_('<=', [A,B], O) :- num_val_(A, A1), num_val_(B, B1), rt_bool_(A1 =< B1, O).
+rt_('>=', [A,B], O) :- num_val_(A, A1), num_val_(B, B1), rt_bool_(A1 >= B1, O).
+rt_('==', [A,B], O) :- ( metta_eq_(A, B) -> O = 'True' ; O = 'False' ).
+rt_(and, [A,B], O) :- ( A == 'True', B == 'True' -> O = 'True' ; O = 'False' ).
+rt_(or, [A,B], O) :- ( ( A == 'True' ; B == 'True' ) -> O = 'True' ; O = 'False' ).
+rt_(not, [A], O) :- ( A == 'True' -> O = 'False' ; O = 'True' ).
+rt_bool_(G, O) :- ( call(G) -> O = 'True' ; O = 'False' ).
+
+% repr_p(+Value, -Str): MeTTa text of a value as a string term.
+repr_p(V, '$str'(A)) :- repr_cs_(V, Cs), atom_chars(A, Cs).
+repr_cs_(V, "$_") :- var(V), !.
+repr_cs_(V, Cs) :- number(V), !, number_chars(V, Cs).
+repr_cs_('$dec'(A), Cs) :- !, atom_chars(A, Cs).
+repr_cs_('$str'(A), Cs) :- !, atom_chars(A, Inner), append(["\"", Inner, "\""], Cs).
+repr_cs_([], "()") :- !.
+repr_cs_(A, Cs) :- atom(A), !, atom_chars(A, Cs).
+repr_cs_(L, Cs) :- L = [_|_], !, repr_items_(L, Parts), append(Parts, Body), append(["(", Body, ")"], Cs).
+repr_cs_(_, "?").
+repr_items_([], []).
+repr_items_([X], [Cs]) :- !, repr_cs_(X, Cs).
+repr_items_([X|Xs], [Cs, " "|Rest]) :- repr_cs_(X, Cs), repr_items_(Xs, Rest).
+
+% map_atom_p(+List, +F, -Out) / maplist_p(+F, +List, -Out)
+map_atom_p(L, F, O) :- maplist(call_f_(F), L, O).
+maplist_p(F, L, O) :- maplist(call_f_(F), L, O).
+call_f_(F, X, O) :- F = [H|_], atom(H), H \== partial, H \== '|->', !,
+    append(F, [X], L), apply_p(L, O).
+call_f_(F, X, O) :- apply_p([F, X], O).
+
+
+
