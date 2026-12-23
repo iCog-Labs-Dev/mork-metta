@@ -2,14 +2,17 @@
 mod lower;
 mod mork_space;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::path::{Path, PathBuf};
 
 use wam_core::{LeafAnswer, Machine, MachineBuilder, Term};
 
 use crate::atom::Numeric;
 use crate::parser::{Expr, TopForm, parse_forms};
-use lower::{DEC, Lowerer, STR, canonical_decimal, conjunction};
+use lower::{
+    DEC, Lowerer, MettaImportTarget, STR, canonical_decimal, conjunction, parse_metta_import_target,
+};
 use mork_space::MorkHooks;
 
 const HOST_ERROR: &str = "$host_error";
@@ -41,6 +44,11 @@ pub struct Wam {
     queries: usize,
     clp: bool,
     sigs: lower::Sigs,
+    imported_prolog_funcs: HashSet<String>,
+    dynamic_prolog_imports: bool,
+    translator_rules: HashSet<String>,
+    translator_eqs: Vec<Expr>,
+    imported_paths: HashSet<PathBuf>,
 }
 
 impl Wam {
@@ -53,6 +61,9 @@ impl Wam {
         for answer in machine.run_query("use_module(library(lists)).") {
             drop(answer);
         }
+        for answer in machine.run_query("use_module(library(os)).") {
+            drop(answer);
+        }
         machine.consult_module_string("user", include_str!("prelude.pl"));
         Self {
             machine,
@@ -61,7 +72,20 @@ impl Wam {
             queries: 0,
             clp: false,
             sigs: HashMap::new(),
+            imported_prolog_funcs: HashSet::new(),
+            dynamic_prolog_imports: false,
+            translator_rules: HashSet::new(),
+            translator_eqs: Vec::new(),
+            imported_paths: HashSet::new(),
         }
+    }
+
+    fn lowerer<'a>(&'a self, defs: &'a HashMap<String, Vec<usize>>) -> Lowerer<'a> {
+        Lowerer::new(defs)
+            .with_sigs(&self.sigs)
+            .with_imported(&self.imported_prolog_funcs)
+            .with_dynamic_imports(self.dynamic_prolog_imports)
+            .with_translator_rules(&self.translator_rules, &self.translator_eqs)
     }
 
     /// Parses and compiles MeTTa `(= (f ..) body)` definitions onto the WAM.
@@ -69,6 +93,10 @@ impl Wam {
     /// # Errors
     /// Returns a `WamError` if parsing, lowering, or Prolog compilation fails.
     pub fn load(&mut self, src: &str) -> Result<(), WamError> {
+        self.load_from_dir(src, Path::new("."))
+    }
+
+    fn load_from_dir(&mut self, src: &str, current_dir: &Path) -> Result<(), WamError> {
         if src.contains("#+") && !self.clp {
             self.clp = true;
             for answer in self.machine.run_query("use_module(library(clpz)).") {
@@ -76,6 +104,29 @@ impl Wam {
             }
         }
         let forms = parse_forms(src)?;
+        let mut import_targets = Vec::new();
+        for form in &forms {
+            let (TopForm::Runnable(e) | TopForm::Definition(e)) = form;
+            collect_metta_imports(e, &mut import_targets);
+        }
+        self.preload_imports(&import_targets, current_dir)?;
+        for form in &forms {
+            match form {
+                TopForm::Runnable(e) => {
+                    collect_literal_op_names(
+                        e,
+                        "import_prolog_function",
+                        &mut self.imported_prolog_funcs,
+                    );
+                    self.dynamic_prolog_imports |= has_nonliteral_import_prolog_function(e);
+                    collect_literal_op_names(e, "add-translator-rule!", &mut self.translator_rules);
+                }
+                TopForm::Definition(e) => {
+                    self.dynamic_prolog_imports |= has_nonliteral_import_prolog_function(e);
+                    collect_literal_op_names(e, "add-translator-rule!", &mut self.translator_rules);
+                }
+            }
+        }
         for form in &forms {
             if let TopForm::Definition(Expr::List(p)) = form
                 && let [Expr::Symbol(c), Expr::Symbol(name), Expr::List(t)] = &p[..]
@@ -97,6 +148,7 @@ impl Wam {
                 _ => None,
             })
             .collect();
+        self.translator_eqs.extend(defs.iter().cloned());
 
         // Names that `add-atom` or `remove-atom` touch on `&self` become dynamic rules.
         let mut dynamic: Vec<(String, usize)> = Vec::new();
@@ -141,10 +193,13 @@ impl Wam {
             if let TopForm::Definition(e) = form
                 && !is_equation(e)
             {
-                let mut lowerer = Lowerer::new(&self.defs).with_sigs(&self.sigs);
+                let mut lowerer = self.lowerer(&self.defs);
                 let term = lowerer.fact(e)?;
                 asserts.append(&mut lowerer.take_deferred());
-                asserts.push(Term::Compound("space_put_".into(), vec![Term::Atom("&self".into()), term]));
+                asserts.push(Term::Compound(
+                    "space_put_".into(),
+                    vec![Term::Atom("&self".into()), term],
+                ));
             }
         }
 
@@ -157,10 +212,13 @@ impl Wam {
             }
         }
         for fact in &spec {
-            let mut lowerer = Lowerer::new(&self.defs).with_sigs(&self.sigs);
+            let mut lowerer = self.lowerer(&self.defs);
             let term = lowerer.fact(fact)?;
             asserts.append(&mut lowerer.take_deferred());
-            asserts.push(Term::Compound("space_put_".into(), vec![Term::Atom("&self".into()), term]));
+            asserts.push(Term::Compound(
+                "space_put_".into(),
+                vec![Term::Atom("&self".into()), term],
+            ));
         }
 
         // A `match &self (= ..)` query reads equations as data: expose them as facts.
@@ -171,15 +229,18 @@ impl Wam {
         }
         if wants_eqs {
             for def in &defs {
-                let mut lowerer = Lowerer::new(&self.defs).with_sigs(&self.sigs);
+                let mut lowerer = self.lowerer(&self.defs);
                 let term = lowerer.fact(def)?;
                 asserts.append(&mut lowerer.take_deferred());
-                asserts.push(Term::Compound("space_put_".into(), vec![Term::Atom("&self".into()), term]));
+                asserts.push(Term::Compound(
+                    "space_put_".into(),
+                    vec![Term::Atom("&self".into()), term],
+                ));
             }
         }
 
         for def in &dyn_defs {
-            let mut lowerer = Lowerer::new(&self.defs).with_sigs(&self.sigs);
+            let mut lowerer = self.lowerer(&self.defs);
             let term = lowerer.fact(def)?;
             asserts.append(&mut lowerer.take_deferred());
             asserts.push(Term::Compound(
@@ -191,10 +252,10 @@ impl Wam {
         let mut rules = Vec::with_capacity(defs.len());
         let mut aux: Vec<Term> = Vec::new();
         for def in &defs {
-            let mut lowerer = Lowerer::new(&self.defs).with_sigs(&self.sigs);
+            let mut lowerer = self.lowerer(&self.defs);
             rules.push(lowerer.rule(def)?);
             aux.append(&mut lowerer.take_aux());
-            let mut num = Lowerer::new(&self.defs).with_sigs(&self.sigs);
+            let mut num = self.lowerer(&self.defs);
             if let Some(r) = num.rule_num(def)? {
                 rules.push(r);
                 aux.append(&mut num.take_aux());
@@ -264,6 +325,12 @@ impl Wam {
     /// # Errors
     /// Returns a `WamError` if lowering, compiling, or running the query fails.
     pub fn eval(&mut self, e: &Expr) -> Result<Vec<Expr>, WamError> {
+        let mut import_targets = Vec::new();
+        collect_metta_imports(e, &mut import_targets);
+        self.preload_imports(&import_targets, Path::new("."))?;
+        collect_literal_op_names(e, "import_prolog_function", &mut self.imported_prolog_funcs);
+        self.dynamic_prolog_imports |= has_nonliteral_import_prolog_function(e);
+        collect_literal_op_names(e, "add-translator-rule!", &mut self.translator_rules);
         self.queries += 1;
         let name = format!("$q{}", self.queries);
         let res = Term::Var("Res".into());
@@ -274,7 +341,7 @@ impl Wam {
                 e.push(*n);
             }
         }
-        let mut lowerer = Lowerer::new(&all).with_sigs(&self.sigs);
+        let mut lowerer = self.lowerer(&all);
         let mut goals = Vec::new();
         lowerer.body(e, &res, &mut goals)?;
 
@@ -430,6 +497,108 @@ fn collect_dynamic(e: &Expr, out: &mut Vec<(String, usize)>) {
             collect_dynamic(i, out);
         }
     }
+}
+
+/// Recursively loads literal `(import! &self (library NAME))` and `.metta` file targets
+/// before compiling the caller forms, deduping canonicalized paths to stop cycles and repeats.
+impl Wam {
+    fn preload_imports(
+        &mut self,
+        targets: &[MettaImportTarget],
+        current_dir: &Path,
+    ) -> Result<(), WamError> {
+        for target in targets {
+            let candidate = match target {
+                MettaImportTarget::Library(name) => {
+                    let filename = if name.ends_with(".metta") {
+                        name.clone()
+                    } else {
+                        format!("{name}.metta")
+                    };
+                    PathBuf::from("lib").join(filename)
+                }
+                MettaImportTarget::File(path) => {
+                    let cwd_path = PathBuf::from(path);
+                    if cwd_path.exists() || current_dir == Path::new(".") {
+                        cwd_path
+                    } else {
+                        current_dir.join(path)
+                    }
+                }
+            };
+            let canonical = std::fs::canonicalize(&candidate).map_err(|e| {
+                WamError(format!(
+                    "import!: cannot find '{}': {e}",
+                    candidate.display()
+                ))
+            })?;
+            if !self.imported_paths.insert(canonical.clone()) {
+                continue;
+            }
+            let imported_src = std::fs::read_to_string(&canonical).map_err(|e| {
+                WamError(format!(
+                    "import!: cannot read '{}': {e}",
+                    canonical.display()
+                ))
+            })?;
+            let nested_dir = canonical.parent().unwrap_or(Path::new("."));
+            self.load_from_dir(&imported_src, nested_dir)?;
+        }
+        Ok(())
+    }
+}
+
+/// Finds literal `(import! &self Target)` MeTTa file/library targets inside `e`.
+fn collect_metta_imports(e: &Expr, out: &mut Vec<MettaImportTarget>) {
+    if let Expr::List(items) = e {
+        if let [Expr::Symbol(op), Expr::Symbol(space), target] = &items[..]
+            && op == "import!"
+            && space == "&self"
+            && let Some(parsed) = parse_metta_import_target(target)
+        {
+            out.push(parsed);
+        }
+        for item in items.iter() {
+            collect_metta_imports(item, out);
+        }
+    }
+}
+
+/// Finds literal `(op_name NAME)` requests anywhere inside `e`.
+fn collect_literal_op_names(e: &Expr, op_name: &str, out: &mut HashSet<String>) {
+    if let Expr::List(items) = e {
+        if let [Expr::Symbol(op), arg] = &items[..]
+            && op == op_name
+        {
+            match arg {
+                Expr::Symbol(name) if !name.starts_with('$') => {
+                    out.insert(name.clone());
+                }
+                Expr::Str(name) => {
+                    out.insert(name.clone());
+                }
+                _ => {}
+            }
+        }
+        for item in items.iter() {
+            collect_literal_op_names(item, op_name, out);
+        }
+    }
+}
+
+/// True if `e` contains `(import_prolog_function arg)` with a nonliteral `$var` or expr arg.
+fn has_nonliteral_import_prolog_function(e: &Expr) -> bool {
+    let Expr::List(items) = e else {
+        return false;
+    };
+    if let [Expr::Symbol(op), arg] = &items[..]
+        && op == "import_prolog_function"
+        && !matches!(arg, Expr::Symbol(name) if !name.starts_with('$'))
+        && !matches!(arg, Expr::Str(_))
+    {
+        return true;
+    }
+    items.iter().any(has_nonliteral_import_prolog_function)
 }
 
 /// True for `(= ..)` forms. Other top-level forms (types, facts) are handled by later tickets.
