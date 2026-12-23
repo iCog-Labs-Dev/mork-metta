@@ -178,6 +178,8 @@ rt_(succeedsPredicate, [P], O) :- succeeds_predicate_p(P, O).
 rt_(assertzPredicate, [P], O) :- assertz_predicate_p(P, O).
 rt_(retractPredicate, [P], O) :- retract_predicate_p(P, O).
 rt_(translatePredicate, [P], O) :- translate_predicate_p(P, O).
+rt_(import_prolog_function, [P], O) :- import_prolog_function_p(P, O).
+rt_('add-translator-rule!', [P], O) :- add_translator_rule_p(P, O).
 
 rt_(quote, [X], X).
 rt_(empty, _, _) :- fail.
@@ -231,6 +233,7 @@ call_f_(F, X, O) :- apply_p([F, X], O).
 % Spaces use the host store. '$bind'(Name, Value) holds bind! tokens.
 :- dynamic('$bind'/2).
 :- dynamic('$nspaces'/1).
+:- dynamic('$imported_prolog'/1).
 
 space_resolve_(X, V) :- ( atom(X), '$bind'(X, V0) -> V = V0 ; V = X ).
 space_reference_(S) :- atom(S), sub_atom(S, 0, 1, _, '&').
@@ -445,6 +448,45 @@ retract_predicate_p(P, O) :-
 translate_predicate_p(P, []) :-
     prolog_goal_term_(P, translatePredicate/1, Goal),
     call(Goal).
+
+normalize_name_arg_(Name, Norm) :-
+    (   atom(Name), Name \== [] -> Norm = Name
+    ;   nonvar(Name), Name = '$str'(S), atom(S) -> Norm = S
+    ).
+
+validate_name_arg_(Name, _, 'True') :-
+    normalize_name_arg_(Name, _), !.
+validate_name_arg_(Other, What, _) :-
+    atom_chars(What, WhatCs),
+    repr_cs_(Other, Value),
+    append([WhatCs, " expects symbol or string, got ", Value], Chars),
+    atom_chars(Message, Chars),
+    throw('$host_error'(Message)).
+
+import_prolog_function_p(Name, 'True') :-
+    normalize_name_arg_(Name, Norm), !,
+    ( '$imported_prolog'(Norm) -> true ; assertz('$imported_prolog'(Norm)) ).
+import_prolog_function_p(Other, Out) :-
+    validate_name_arg_(Other, import_prolog_function, Out).
+
+add_translator_rule_p(Name, Out) :-
+    validate_name_arg_(Name, 'add-translator-rule!', Out).
+
+prolog_call_or_data_(H, As, O) :-
+    '$imported_prolog'(H), !,
+    prolog_invoke_imported_(H, As, O).
+prolog_call_or_data_(H, As, [H|As]).
+
+prolog_unify_if_data_(H, As, O) :-
+    ( '$imported_prolog'(H) -> true ; O = [H|As] ).
+
+prolog_call_if_imported_(H, As, O) :-
+    ( '$imported_prolog'(H) -> prolog_invoke_imported_(H, As, O) ; true ).
+
+prolog_invoke_imported_(H, As, O) :-
+    append(As, [O], Args),
+    G =.. [H|Args],
+    call(G).
 
 prolog_strip_quote_(X, Y) :-
     nonvar(X), X = ['quote', Inner], !,
