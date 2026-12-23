@@ -1379,7 +1379,7 @@ impl<'d> Lowerer<'d> {
             [e] => {
                 let tv = self.fresh();
                 let mut inner = Vec::new();
-                self.body(e, &tv, &mut inner)?;
+                self.body_for_aggregation(e, &tv, &mut inner)?;
                 let call = self.lift(conjunction(inner));
                 goals.push(Term::Compound(
                     "findall".into(),
@@ -1668,7 +1668,7 @@ impl<'d> Lowerer<'d> {
         match rest {
             [e] => {
                 let mut inner = Vec::new();
-                self.body(e, out, &mut inner)?;
+                self.body_for_aggregation(e, out, &mut inner)?;
                 goals.push(Term::Compound("once".into(), vec![conjunction(inner)]));
                 Ok(true)
             }
@@ -1797,6 +1797,42 @@ impl<'d> Lowerer<'d> {
         goals.append(&mut self.deferred);
     }
 
+    /// Lowers direct `(match space (, pat...) tmpl)` children of `collapse`/`once` cleanly,
+    /// streaming pure multi-matches while falling back to standard lowering elsewhere.
+    fn body_for_aggregation(
+        &mut self,
+        e: &Expr,
+        out: &Term,
+        goals: &mut Vec<Term>,
+    ) -> Result<(), String> {
+        if let Expr::List(items) = e
+            && let Some((Expr::Symbol(h), rest)) = items.split_first()
+            && h == "match"
+            && self.b_match_mode(rest, out, goals, true)?
+        {
+            return Ok(());
+        }
+        self.body(e, out, goals)
+    }
+
+    fn is_simple_data_template(&self, tmpl: &Expr) -> bool {
+        match tmpl {
+            Expr::Symbol(_) | Expr::Number(_) | Expr::Str(_) => true,
+            Expr::List(items) => match items.split_first() {
+                None => true,
+                Some((Expr::Symbol(h), args)) => {
+                    !h.starts_with('$')
+                        && !self.defs.contains_key(h)
+                        && !self.imported.is_some_and(|set| set.contains(h))
+                        && !self.translator_rules.is_some_and(|set| set.contains(h))
+                        && !BUILTINS.iter().any(|(n, _)| *n == h.as_str())
+                        && args.iter().all(is_simple_template_atom)
+                }
+                Some(_) => false,
+            },
+        }
+    }
+
     /// `(match space pattern template)`: every stored atom unifying with `pattern`.
     fn b_match(
         &mut self,
@@ -1804,6 +1840,16 @@ impl<'d> Lowerer<'d> {
         rest: &[Expr],
         out: &Term,
         goals: &mut Vec<Term>,
+    ) -> Result<bool, String> {
+        self.b_match_mode(rest, out, goals, false)
+    }
+
+    fn b_match_mode(
+        &mut self,
+        rest: &[Expr],
+        out: &Term,
+        goals: &mut Vec<Term>,
+        stream_multi: bool,
     ) -> Result<bool, String> {
         let [space, pat, tmpl] = rest else {
             return Ok(false);
@@ -1819,10 +1865,12 @@ impl<'d> Lowerer<'d> {
                 patterns.push(self.quoted(part)?);
                 self.drain_deferred(goals);
             }
-            goals.push(Term::compound(
-                "space_match_all_",
-                [sv, Term::List(patterns)],
-            ));
+            let pred = if stream_multi && self.is_simple_data_template(tmpl) {
+                "space_match_each_"
+            } else {
+                "space_match_all_"
+            };
+            goals.push(Term::compound(pred, [sv, Term::List(patterns)]));
         } else {
             let pattern = self.quoted(pat)?;
             self.drain_deferred(goals);
