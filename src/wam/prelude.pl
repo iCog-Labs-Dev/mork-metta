@@ -412,3 +412,69 @@ hp_try_([p(T,G)|Ps], B, Done, Left) :-
     ;   Done = D1, Left = [p(T,G)|L1]
     ),
     hp_try_(Ps, B, D1, L1).
+prolog_data_args_([], _, []).
+prolog_data_args_([A|As], Ctx, [P|Ps]) :-
+    prolog_data_term_(A, Ctx, P),
+    prolog_data_args_(As, Ctx, Ps).
+
+prolog_data_term_(In, _, In) :- var(In), !.
+prolog_data_term_('$dec'(A), _, Out) :- atom(A), !,
+    ( num_val_('$dec'(A), N) -> Out = N ; Out = '$dec'(A) ).
+prolog_data_term_('$str'(A), _, '$str'(A)) :- atom(A), !.
+prolog_data_term_(['Predicate', Inner], Ctx, Out) :- !,
+    prolog_strip_quote_(Inner, Raw),
+    prolog_goal_term_(Raw, Ctx, Out).
+prolog_data_term_(['quote', Inner], Ctx, Out) :- !,
+    prolog_strip_quote_(Inner, Raw),
+    prolog_data_term_(Raw, Ctx, Out).
+prolog_data_term_(['library', Arg], Ctx, library(PArg)) :- !,
+    prolog_data_term_(Arg, Ctx, PArg).
+prolog_data_term_([Head|Args], Ctx, Out) :-
+    atom(Head), prolog_op_functor_(Head), !,
+    prolog_op_term_(Head, Args, Ctx, Out).
+prolog_data_term_([], _, []) :- !.
+prolog_data_term_([H|T], Ctx, [H1|T1]) :- !,
+    prolog_data_term_(H, Ctx, H1),
+    prolog_data_term_(T, Ctx, T1).
+prolog_data_term_(In, _, In).
+
+prolog_op_term_(Head, Args, Ctx, Out) :-
+    prolog_control_functor_(Head), !,
+    prolog_compound_goal_(Head, Args, Ctx, Out).
+prolog_op_term_(Head, Args, Ctx, Out) :-
+    prolog_data_args_(Args, Ctx, PArgs),
+    Out =.. [Head|PArgs].
+
+prolog_control_functor_(',').
+prolog_control_functor_(';').
+prolog_control_functor_('->').
+prolog_control_functor_('*->').
+prolog_control_functor_('\\+').
+prolog_control_functor_(not).
+
+prolog_op_functor_(Op) :- prolog_control_functor_(Op), !.
+prolog_op_functor_(':-').
+prolog_op_functor_('?-').
+prolog_op_functor_('+').
+prolog_op_functor_('-').
+prolog_op_functor_('*').
+prolog_op_functor_('/').
+prolog_op_functor_('//').
+prolog_op_functor_(mod).
+prolog_op_functor_(rem).
+prolog_op_functor_(abs).
+prolog_op_functor_(min).
+prolog_op_functor_(max).
+prolog_op_functor_(sqrt).
+prolog_op_functor_('**').
+prolog_op_functor_('^').
+prolog_op_functor_(div).
+prolog_op_functor_(rdiv).
+prolog_op_functor_('=').
+prolog_op_functor_('\\=').
+prolog_op_functor_('<').
+prolog_op_functor_('>').
+prolog_op_functor_('=<').
+prolog_op_functor_('>=').
+prolog_op_functor_('=:=').
+prolog_op_functor_('=\\=').
