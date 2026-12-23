@@ -162,10 +162,22 @@ apply_p(L, L).
 
 rt_special_(quote). rt_special_(if). rt_special_(let). rt_special_(chain).
 rt_special_(superpose). rt_special_(collapse). rt_special_(empty). rt_special_('|->').
+rt_special_('Predicate').
 
 rt_value_('+'). rt_value_('-'). rt_value_('*'). rt_value_('/'). rt_value_('%').
 rt_value_('<'). rt_value_('>'). rt_value_('<='). rt_value_('>='). rt_value_('==').
 rt_value_(and). rt_value_(or). rt_value_(not). rt_value_(min). rt_value_(max).
+rt_value_(callPredicate). rt_value_(succeedsPredicate).
+rt_value_(assertzPredicate). rt_value_(retractPredicate).
+rt_value_(translatePredicate). rt_value_(import_prolog_function).
+rt_value_('add-translator-rule!').
+
+rt_('Predicate', [X], ['Predicate', X]).
+rt_(callPredicate, [P], O) :- call_predicate_p(P, O).
+rt_(succeedsPredicate, [P], O) :- succeeds_predicate_p(P, O).
+rt_(assertzPredicate, [P], O) :- assertz_predicate_p(P, O).
+rt_(retractPredicate, [P], O) :- retract_predicate_p(P, O).
+rt_(translatePredicate, [P], O) :- translate_predicate_p(P, O).
 
 rt_(quote, [X], X).
 rt_(empty, _, _) :- fail.
@@ -412,6 +424,28 @@ hp_try_([p(T,G)|Ps], B, Done, Left) :-
     ;   Done = D1, Left = [p(T,G)|L1]
     ),
     hp_try_(Ps, B, D1, L1).
+
+% ---- Prolog predicate bridge for callPredicate, succeedsPredicate, assertzPredicate, retractPredicate. ----
+call_predicate_p(P, 'True') :-
+    prolog_goal_term_(P, callPredicate/1, Goal),
+    call(Goal).
+
+succeeds_predicate_p(P, O) :-
+    prolog_goal_term_(P, succeedsPredicate/1, Goal),
+    ( once(call(Goal)) -> O = 'True' ; O = 'False' ).
+
+assertz_predicate_p(P, 'True') :-
+    prolog_goal_term_(P, assertzPredicate/1, Clause),
+    assertz(Clause).
+
+retract_predicate_p(P, O) :-
+    prolog_goal_term_(P, retractPredicate/1, Clause),
+    ( once(retract(Clause)) -> O = 'True' ; O = 'False' ).
+
+translate_predicate_p(P, []) :-
+    prolog_goal_term_(P, translatePredicate/1, Goal),
+    call(Goal).
+
 prolog_strip_quote_(X, Y) :-
     nonvar(X), X = ['quote', Inner], !,
     prolog_strip_quote_(Inner, Y).
