@@ -1698,6 +1698,42 @@ pub(super) fn conjunction(mut goals: Vec<Term>) -> Term {
     acc
 }
 
+fn match_translator_expr(pat: &Expr, arg: &Expr, bindings: &mut HashMap<String, Expr>) -> bool {
+    match pat {
+        Expr::Symbol(p) if p.starts_with('$') => match bindings.get(p) {
+            Some(prev) => prev == arg,
+            None => {
+                bindings.insert(p.clone(), arg.clone());
+                true
+            }
+        },
+        Expr::List(pats) => {
+            matches!(arg, Expr::List(args) if pats.len() == args.len() && pats.iter().zip(args.iter()).all(|(p, a)| match_translator_expr(p, a, bindings)))
+        }
+        _ => pat == arg,
+    }
+}
+
+fn subst_translator_expr(expr: &Expr, bindings: &HashMap<String, Expr>) -> Expr {
+    match expr {
+        Expr::Symbol(s) if s.starts_with('$') => {
+            bindings.get(s).cloned().unwrap_or_else(|| expr.clone())
+        }
+        Expr::List(items) => {
+            let mapped: Vec<Expr> = items
+                .iter()
+                .map(|item| subst_translator_expr(item, bindings))
+                .collect();
+            Expr::List(mapped.into())
+        }
+        _ => expr.clone(),
+    }
+}
+
+fn is_simple_template_atom(e: &Expr) -> bool {
+    matches!(e, Expr::Symbol(_) | Expr::Number(_) | Expr::Str(_))
+}
+
 /// Goal that binds `v` to the number `n` by parsing its text (floats and big integers
 /// cannot cross the fork's term bridge directly).
 fn number_goal(v: &Term, n: &Numeric) -> Term {
