@@ -490,6 +490,599 @@ impl<'d> Lowerer<'d> {
         Ok(Some((head_name, clause)))
     }
 
+    /// `(call e)` and `(reduce e)` evaluate `e` and return its value.
+    fn b_same(
+        &mut self,
+        _h: &str,
+        rest: &[Expr],
+        out: &Term,
+        goals: &mut Vec<Term>,
+    ) -> Result<bool, String> {
+        match rest {
+            [e] => {
+                if let Expr::List(items) = e
+                    && let Some(Expr::Symbol(f)) = items.first()
+                    && !self.defs.contains_key(f)
+                    && !BUILTINS.iter().any(|(n, _)| n == f)
+                {
+                    // Unknown head: it may be added at run time, so look it up then.
+                    let q = self.quoted(e)?;
+                    goals.push(Term::Compound("eval_p".into(), vec![q, out.clone()]));
+                } else {
+                    self.body(e, out, goals)?;
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn if_cond(&mut self, c: &Expr, goals: &mut Vec<Term>) -> Result<(Term, Vec<String>), String> {
+        if let Expr::List(items) = c
+            && let [Expr::Symbol(eq), x, y] = &items[..]
+            && eq == "=="
+            && !self.defs.contains_key("==")
+            && !self.defs.contains_key("%")
+        {
+            let (zero_side, rem_side) = match (x, y) {
+                (Expr::Number(Numeric::Int(i)), r) if i.to_string() == "0" => (true, r),
+                (r, Expr::Number(Numeric::Int(i))) if i.to_string() == "0" => (true, r),
+                (_, r) => (false, r),
+            };
+            if zero_side
+                && let Expr::List(ri) = rem_side
+                && let [Expr::Symbol(pc), a, b] = &ri[..]
+                && pc == "%"
+                && self.is_known_num(a)
+                && self.is_known_num(b)
+            {
+                let (av, _) = self.operand(a, goals)?;
+                let (bv, _) = self.operand(b, goals)?;
+                let mut cond_goals = Vec::new();
+                let an = self.num_operand(av, &mut cond_goals);
+                let bn = self.num_operand(bv, &mut cond_goals);
+                cond_goals.push(Term::Compound(
+                    "=:=".into(),
+                    vec![Term::Integer(0.into()), Term::Compound("rem".into(), vec![an, bn])],
+                ));
+                return Ok((conjunction(cond_goals), Vec::new()));
+            }
+        }
+        if let Expr::List(items) = c
+            && let [Expr::Symbol(sym), a, b] = &items[..]
+            && matches!(sym.as_str(), "<" | ">" | "<=" | ">=" | "==")
+            && !self.defs.contains_key(sym)
+        {
+            let (av, _) = self.operand(a, goals)?;
+            let (bv, _) = self.operand(b, goals)?;
+            let mut proved = Vec::new();
+            if sym != "==" {
+                for t in [&av, &bv] {
+                    if let Term::Var(n) = t {
+                        if n.starts_with("V_") {
+                            proved.push(n.clone());
+                        } else if let Some((_, srcs)) = self.temp_src.iter().find(|(k, _)| k == n) {
+                            proved.extend(srcs.iter().cloned());
+                        }
+                    }
+                }
+            }
+            let op = if sym == "<=" { "=<" } else { sym.as_str() };
+            if sym == "==" {
+                return Ok((Term::Compound("metta_eq_".into(), vec![av, bv]), proved));
+            }
+            let mut cond_goals = Vec::new();
+            let an = self.num_operand(av, &mut cond_goals);
+            let bn = self.num_operand(bv, &mut cond_goals);
+            cond_goals.push(Term::Compound(op.into(), vec![an, bn]));
+            return Ok((conjunction(cond_goals), proved));
+        }
+        let cv = self.fresh();
+        self.body(c, &cv, goals)?;
+        Ok((Term::Compound("==".into(), vec![cv, atom("True")]), Vec::new()))
+    }
+
+    fn b_if(
+        &mut self,
+        _h: &str,
+        rest: &[Expr],
+        out: &Term,
+        goals: &mut Vec<Term>,
+    ) -> Result<bool, String> {
+        match rest {
+            [c, t, f] => {
+                let (cond, proved) = self.if_cond(c, goals)?;
+                let mark = self.num_vars.len();
+                self.num_vars.extend(proved);
+                let mut then_goals = Vec::new();
+                self.body(t, out, &mut then_goals)?;
+                let mut else_goals = Vec::new();
+                self.body(f, out, &mut else_goals)?;
+                self.num_vars.truncate(mark);
+                goals.push(if_then_else(
+                    cond,
+                    conjunction(then_goals),
+                    conjunction(else_goals),
+                ));
+                Ok(true)
+            }
+            [c, t] => {
+                let (cond, proved) = self.if_cond(c, goals)?;
+                let mark = self.num_vars.len();
+                self.num_vars.extend(proved);
+                let mut then_goals = Vec::new();
+                self.body(t, out, &mut then_goals)?;
+                self.num_vars.truncate(mark);
+                goals.push(if_then_else(cond, conjunction(then_goals), atom("fail")));
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// `*-math` builtins: evaluate the arguments, then run one Prolog arithmetic function.
+    fn b_math(
+        &mut self,
+        h: &str,
+        rest: &[Expr],
+        out: &Term,
+        goals: &mut Vec<Term>,
+    ) -> Result<bool, String> {
+        let func = match (h, rest.len()) {
+            ("pow-math", 2) => "^",
+            ("sqrt-math", 1) => "sqrt",
+            ("abs-math", 1) => "abs",
+            ("trunc-math", 1) => "truncate",
+            ("ceil-math", 1) => "ceiling",
+            ("floor-math", 1) => "floor",
+            ("round-math", 1) => "round",
+            ("sin-math", 1) => "sin",
+            ("asin-math", 1) => "asin",
+            ("cos-math", 1) => "cos",
+            ("acos-math", 1) => "acos",
+            ("tan-math", 1) => "tan",
+            ("atan-math", 1) => "atan",
+            ("log-math", 2) | ("isnan-math", 1) | ("isinf-math", 1) => h,
+            _ => return Ok(false),
+        };
+        let mut vs = Vec::with_capacity(rest.len());
+        for a in rest {
+            let (v, _) = self.operand(a, goals)?;
+            vs.push(self.num_operand(v, goals));
+        }
+        let expr = match (func, &vs[..]) {
+            ("log-math", [base, x]) => Term::Compound(
+                "/".into(),
+                vec![
+                    Term::Compound("log".into(), vec![x.clone()]),
+                    Term::Compound("log".into(), vec![base.clone()]),
+                ],
+            ),
+            ("isnan-math", [x]) | ("isinf-math", [x]) => {
+                let test = if func == "isnan-math" {
+                    Term::Compound("=\\=".into(), vec![x.clone(), x.clone()])
+                } else {
+                    let big = self.fresh();
+                    let codes = "1.7976931348623157e308"
+                        .chars()
+                        .map(|c| Term::Integer(u32::from(c).into()))
+                        .collect();
+                    goals.push(Term::Compound(
+                        "number_codes".into(),
+                        vec![big.clone(), Term::List(codes)],
+                    ));
+                    Term::Compound(
+                        ">".into(),
+                        vec![Term::Compound("abs".into(), vec![x.clone()]), big],
+                    )
+                };
+                goals.push(if_then_else(
+                    test,
+                    unify(out.clone(), atom("True")),
+                    unify(out.clone(), atom("False")),
+                ));
+                return Ok(true);
+            }
+            _ => Term::Compound(func.to_string(), vs),
+        };
+        goals.push(Term::Compound("is".into(), vec![out.clone(), expr]));
+        Ok(true)
+    }
+
+    /// One-argument builtin implemented in `prelude.pl` as `<name>_p(Arg, Out)`.
+    fn b_prelude(
+        &mut self,
+        h: &str,
+        rest: &[Expr],
+        out: &Term,
+        goals: &mut Vec<Term>,
+    ) -> Result<bool, String> {
+        let [a] = rest else { return Ok(false) };
+        let av = self.fresh();
+        self.body(a, &av, goals)?;
+        let name = format!("{}_p", h.replace('-', "_").replace('!', ""));
+        goals.push(Term::Compound(name, vec![av, out.clone()]));
+        Ok(true)
+    }
+
+    /// Like `b_prelude`, but the argument is data and stays unevaluated.
+    fn b_prelude_q(
+        &mut self,
+        h: &str,
+        rest: &[Expr],
+        out: &Term,
+        goals: &mut Vec<Term>,
+    ) -> Result<bool, String> {
+        let [a] = rest else { return Ok(false) };
+        let t = self.quoted(a)?;
+        self.drain_deferred(goals);
+        let name = format!("{}_p", h.replace('-', "_"));
+        goals.push(Term::Compound(name, vec![t, out.clone()]));
+        Ok(true)
+    }
+
+    /// Stream set operations: collect each nondeterministic argument, apply the atom op, enumerate.
+    fn b_stream(
+        &mut self,
+        h: &str,
+        rest: &[Expr],
+        out: &Term,
+        goals: &mut Vec<Term>,
+    ) -> Result<bool, String> {
+        if rest.is_empty() || rest.len() > 2 {
+            return Ok(false);
+        }
+        if (h == "unique") != (rest.len() == 1) {
+            return Ok(false);
+        }
+        let mut lists = Vec::new();
+        for e in rest {
+            let (tv, lv) = (self.fresh(), self.fresh());
+            let mut inner = Vec::new();
+            self.body(e, &tv, &mut inner)?;
+            goals.push(Term::Compound(
+                "findall".into(),
+                vec![tv, conjunction(inner), lv.clone()],
+            ));
+            lists.push(lv);
+        }
+        let res = self.fresh();
+        let name = format!("{h}_atom_p");
+        lists.push(res.clone());
+        goals.push(Term::Compound(name, lists));
+        goals.push(Term::Compound("member".into(), vec![out.clone(), res]));
+        Ok(true)
+    }
+
+    /// Two evaluated arguments passed to the prelude predicate `<name>_p/3`.
+    fn b_prelude2(
+        &mut self,
+        h: &str,
+        rest: &[Expr],
+        out: &Term,
+        goals: &mut Vec<Term>,
+    ) -> Result<bool, String> {
+        let [a, b] = rest else { return Ok(false) };
+        let (av, bv) = (self.fresh(), self.fresh());
+        self.body(a, &av, goals)?;
+        self.body(b, &bv, goals)?;
+        let name = format!("{}_p", h.replace('-', "_").replace('!', ""));
+        goals.push(Term::Compound(name, vec![av, bv, out.clone()]));
+        Ok(true)
+    }
+
+    /// `(chain e $v body)` is `(let $v e body)`.
+    fn b_chain(
+        &mut self,
+        _h: &str,
+        rest: &[Expr],
+        out: &Term,
+        goals: &mut Vec<Term>,
+    ) -> Result<bool, String> {
+        let [value, var, body] = rest else {
+            return Ok(false);
+        };
+        let swapped = [var.clone(), value.clone(), body.clone()];
+        self.b_let("let", &swapped, out, goals)
+    }
+
+    /// True when `e` is an i64 int literal or a `$var` already proved numeric.
+    fn is_known_num(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Number(Numeric::Int(i)) => i64::try_from(i).is_ok(),
+            Expr::Symbol(s) => s
+                .strip_prefix('$')
+                .is_some_and(|n| self.num_vars.contains(&format!("V_{n}"))),
+            _ => false,
+        }
+    }
+
+    /// True when `e` always evaluates to a number: a known number, or built-in
+    /// `+ - * % min max` (not redefined by the user) on such operands.
+    fn is_num_expr(&self, e: &Expr) -> bool {
+        if self.is_known_num(e) {
+            return true;
+        }
+        if let Expr::List(items) = e
+            && let [Expr::Symbol(op), a, b] = &items[..]
+            && matches!(op.as_str(), "+" | "-" | "*" | "%" | "min" | "max")
+            && !self.defs.contains_key(op)
+        {
+            return self.is_num_expr(a) && self.is_num_expr(b);
+        }
+        false
+    }
+
+    /// Lower an operand. Returns (term, known_number). A small int literal needs no goal and no number/1 check.
+    fn operand(&mut self, e: &Expr, goals: &mut Vec<Term>) -> Result<(Term, bool), String> {
+        if let Expr::Number(Numeric::Int(i)) = e
+            && i64::try_from(i).is_ok()
+        {
+            return Ok((Term::Integer(i.clone()), true));
+        }
+        if let Expr::Symbol(s) = e
+            && let Some(name) = s.strip_prefix('$')
+        {
+            let vn = format!("V_{name}");
+            let known = self.num_vars.contains(&vn);
+            return Ok((Term::Var(vn), known));
+        }
+        let known = self.is_num_expr(e);
+        let v = self.fresh();
+        self.body(e, &v, goals)?;
+        Ok((v, known))
+    }
+
+    /// Converts an operand that might hold `'$dec'(Text)` into a Prolog number when not a small int literal.
+    fn num_operand(&mut self, term: Term, goals: &mut Vec<Term>) -> Term {
+        if matches!(term, Term::Integer(_)) {
+            return term;
+        }
+        let num = self.fresh();
+        goals.push(Term::compound("num_val_", [term, num.clone()]));
+        num
+    }
+
+    fn b_arith(
+        &mut self,
+        h: &str,
+        rest: &[Expr],
+        out: &Term,
+        goals: &mut Vec<Term>,
+    ) -> Result<bool, String> {
+        match rest {
+            [a, b] => {
+                let (av, ak) = self.operand(a, goals)?;
+                let (bv, bk) = self.operand(b, goals)?;
+                let op_name = if h == "%" { "rem" } else { h };
+                let eval = Term::Compound(
+                    "is".into(),
+                    vec![
+                        out.clone(),
+                        Term::Compound(op_name.to_string(), vec![av.clone(), bv.clone()]),
+                    ],
+                );
+                if ak && bk {
+                    if matches!(av, Term::Integer(_)) && matches!(bv, Term::Integer(_)) {
+                        goals.push(eval);
+                    } else {
+                        let an = self.num_operand(av.clone(), goals);
+                        let bn = if bv == av {
+                            an.clone()
+                        } else {
+                            self.num_operand(bv, goals)
+                        };
+                        goals.push(Term::Compound(
+                            "is".into(),
+                            vec![
+                                out.clone(),
+                                Term::Compound(op_name.to_string(), vec![an, bn]),
+                            ],
+                        ));
+                    }
+                    return Ok(true);
+                }
+                // Non-numeric operands (e.g. unbound variables) leave the expression unreduced.
+                let mut checks = Vec::new();
+                if !ak {
+                    checks.push(Term::Compound("number".into(), vec![av.clone()]));
+                }
+                if !bk && !(!ak && av == bv) {
+                    checks.push(Term::Compound("number".into(), vec![bv.clone()]));
+                }
+                let guarded: Vec<String> = [&av, &bv]
+                    .iter()
+                    .filter_map(|t| match t {
+                        Term::Var(n) if n.starts_with("V_") && !self.num_vars.contains(n) => {
+                            Some(n.clone())
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let both_numbers = conjunction(checks);
+                let mut dec_goals = Vec::new();
+                let an = self.num_operand(av.clone(), &mut dec_goals);
+                let bn = if bv == av {
+                    an.clone()
+                } else {
+                    self.num_operand(bv.clone(), &mut dec_goals)
+                };
+                let dec_eval = Term::Compound(
+                    "is".into(),
+                    vec![
+                        out.clone(),
+                        Term::Compound(op_name.to_string(), vec![an, bn]),
+                    ],
+                );
+                let data = unify(
+                    out.clone(),
+                    Term::List(vec![Term::Atom(h.to_string()), av, bv]),
+                );
+                if let Term::Var(on) = out
+                    && !guarded.is_empty()
+                {
+                    self.temp_src.push((on.clone(), guarded));
+                }
+                goals.push(if_then_else(
+                    both_numbers,
+                    eval,
+                    if_then_else(conjunction(dec_goals), dec_eval, data),
+                ));
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn b_test(
+        &mut self,
+        _h: &str,
+        rest: &[Expr],
+        out: &Term,
+        goals: &mut Vec<Term>,
+    ) -> Result<bool, String> {
+        match rest {
+            [a, b] => {
+                let (tv, lv, av, bv) = (self.fresh(), self.fresh(), self.fresh(), self.fresh());
+                let mut inner = Vec::new();
+                self.body(a, &tv, &mut inner)?;
+                // A nondeterministic left side is compared as the list of all its results.
+                goals.push(Term::Compound(
+                    "findall".into(),
+                    vec![tv, conjunction(inner), lv.clone()],
+                ));
+                goals.push(if_then_else(
+                    unify(lv.clone(), Term::List(vec![av.clone()])),
+                    atom("true"),
+                    if_then_else(
+                        Term::Compound(
+                            "list_to_set".into(),
+                            vec![lv.clone(), Term::List(vec![av.clone()])],
+                        ),
+                        atom("true"),
+                        unify(av.clone(), lv),
+                    ),
+                ));
+                self.body(b, &bv, goals)?;
+                goals.push(if_then_else(
+                    Term::Compound("metta_eq_".into(), vec![av, bv]),
+                    unify(out.clone(), atom("true")),
+                    unify(out.clone(), atom("false")),
+                ));
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn b_cmp(
+        &mut self,
+        h: &str,
+        rest: &[Expr],
+        out: &Term,
+        goals: &mut Vec<Term>,
+    ) -> Result<bool, String> {
+        match rest {
+            [a, b] => {
+                let (av, _) = self.operand(a, goals)?;
+                let (bv, _) = self.operand(b, goals)?;
+                if h == "==" {
+                    goals.push(if_then_else(
+                        Term::Compound("metta_eq_".into(), vec![av, bv]),
+                        unify(out.clone(), atom("True")),
+                        unify(out.clone(), atom("False")),
+                    ));
+                    return Ok(true);
+                }
+                let op = match h {
+                    "<=" => "=<",
+                    other => other,
+                };
+                let mut cond_goals = Vec::new();
+                let an = self.num_operand(av, &mut cond_goals);
+                let bn = self.num_operand(bv, &mut cond_goals);
+                cond_goals.push(Term::Compound(op.into(), vec![an, bn]));
+                goals.push(if_then_else(
+                    conjunction(cond_goals),
+                    unify(out.clone(), atom("True")),
+                    unify(out.clone(), atom("False")),
+                ));
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn b_is_var(
+        &mut self,
+        _h: &str,
+        rest: &[Expr],
+        out: &Term,
+        goals: &mut Vec<Term>,
+    ) -> Result<bool, String> {
+        match rest {
+            [a] => {
+                let av = self.fresh();
+                self.body(a, &av, goals)?;
+                goals.push(if_then_else(
+                    Term::Compound("var".into(), vec![av]),
+                    unify(out.clone(), atom("True")),
+                    unify(out.clone(), atom("False")),
+                ));
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn b_and_or(
+        &mut self,
+        h: &str,
+        rest: &[Expr],
+        out: &Term,
+        goals: &mut Vec<Term>,
+    ) -> Result<bool, String> {
+        match rest {
+            [a, b] => {
+                let (av, bv) = (self.fresh(), self.fresh());
+                self.body(a, &av, goals)?;
+                goals.push(Term::Compound("bool_enum_".into(), vec![av.clone()]));
+                self.body(b, &bv, goals)?;
+                goals.push(Term::Compound("bool_enum_".into(), vec![bv.clone()]));
+                let joiner = if h == "and" { "," } else { ";" };
+                goals.push(if_then_else(
+                    Term::Compound(joiner.into(), vec![truthy(&av), truthy(&bv)]),
+                    unify(out.clone(), atom("True")),
+                    unify(out.clone(), atom("False")),
+                ));
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn b_not(
+        &mut self,
+        _h: &str,
+        rest: &[Expr],
+        out: &Term,
+        goals: &mut Vec<Term>,
+    ) -> Result<bool, String> {
+        match rest {
+            [a] => {
+                let av = self.fresh();
+                self.body(a, &av, goals)?;
+                goals.push(if_then_else(
+                    truthy(&av),
+                    unify(out.clone(), atom("False")),
+                    unify(out.clone(), atom("True")),
+                ));
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
 }
 
 fn unify(a: Term, b: Term) -> Term {
