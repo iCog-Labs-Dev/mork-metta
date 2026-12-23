@@ -1083,6 +1083,565 @@ impl<'d> Lowerer<'d> {
         }
     }
 
+    fn b_let(
+        &mut self,
+        _h: &str,
+        rest: &[Expr],
+        out: &Term,
+        goals: &mut Vec<Term>,
+    ) -> Result<bool, String> {
+        match rest {
+            [pat, val, body] => {
+                let vv = self.fresh();
+                self.body(val, &vv, goals)?;
+                let p = self.pattern(pat)?;
+                goals.append(&mut self.deferred_nums);
+                goals.push(pattern_unify(pat, vv, p));
+                goals.append(&mut self.deferred);
+                self.body(body, out, goals)?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn b_let_star(
+        &mut self,
+        _h: &str,
+        rest: &[Expr],
+        out: &Term,
+        goals: &mut Vec<Term>,
+    ) -> Result<bool, String> {
+        match rest {
+            [Expr::List(bindings), body] => {
+                for b in bindings.iter() {
+                    let Expr::List(pair) = b else {
+                        return Err(format!("let* binding must be a pair: {}", super::show(b)));
+                    };
+                    let [pat, val] = &pair[..] else {
+                        return Err(format!("let* binding must be a pair: {}", super::show(b)));
+                    };
+                    let vv = self.fresh();
+                    self.body(val, &vv, goals)?;
+                    let p = self.pattern(pat)?;
+                    goals.append(&mut self.deferred_nums);
+                    goals.push(pattern_unify(pat, vv, p));
+                    goals.append(&mut self.deferred);
+                }
+                self.body(body, out, goals)?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn b_case(
+        &mut self,
+        _h: &str,
+        rest: &[Expr],
+        out: &Term,
+        goals: &mut Vec<Term>,
+    ) -> Result<bool, String> {
+        match rest {
+            [scrut, Expr::List(arms)] => {
+                let (sv, tv, all, cands) = (self.fresh(), self.fresh(), self.fresh(), self.fresh());
+                let mut inner = Vec::new();
+                self.body(scrut, &tv, &mut inner)?;
+                let call = self.lift(conjunction(inner));
+                goals.push(Term::Compound(
+                    "findall".into(),
+                    vec![tv, call, all.clone()],
+                ));
+                goals.push(if_then_else(
+                    Term::Compound("==".into(), vec![all.clone(), Term::List(vec![])]),
+                    unify(cands.clone(), Term::List(vec![atom("Empty")])),
+                    unify(cands.clone(), all),
+                ));
+                goals.push(Term::Compound("member".into(), vec![sv.clone(), cands]));
+                let mut acc = atom("fail");
+                for arm in arms.iter().rev() {
+                    let Expr::List(pair) = arm else {
+                        return Err(format!("case arm must be a pair: {}", super::show(arm)));
+                    };
+                    let [pat, res] = &pair[..] else {
+                        return Err(format!("case arm must be a pair: {}", super::show(arm)));
+                    };
+                    let p = self.quoted(pat)?;
+                    let mut cond_goals = Vec::new();
+                    self.drain_deferred(&mut cond_goals);
+                    cond_goals.push(pattern_unify(pat, sv.clone(), p));
+                    let mut arm_goals = Vec::new();
+                    self.body(res, out, &mut arm_goals)?;
+                    acc = if_then_else(conjunction(cond_goals), conjunction(arm_goals), acc);
+                }
+                goals.push(acc);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn b_superpose(
+        &mut self,
+        _h: &str,
+        rest: &[Expr],
+        out: &Term,
+        goals: &mut Vec<Term>,
+    ) -> Result<bool, String> {
+        match rest {
+            [Expr::List(alts)] => {
+                let mut acc: Option<Term> = None;
+                for alt in alts.iter().rev() {
+                    let mut alt_goals = Vec::new();
+                    self.body(alt, out, &mut alt_goals)?;
+                    let g = conjunction(alt_goals);
+                    acc = Some(match acc {
+                        None => g,
+                        Some(rest_goal) => Term::Compound(";".into(), vec![g, rest_goal]),
+                    });
+                }
+                goals.push(acc.unwrap_or_else(|| atom("fail")));
+                Ok(true)
+            }
+            [e] => {
+                let lv = self.fresh();
+                self.body(e, &lv, goals)?;
+                goals.push(Term::Compound("member".into(), vec![out.clone(), lv]));
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// `(hyperpose (a b ..))`: like `superpose`, but branches run in rotation under growing
+    /// inference budgets, so a cheap branch answers even when an earlier one is very expensive.
+    fn b_hyperpose(
+        &mut self,
+        h: &str,
+        rest: &[Expr],
+        out: &Term,
+        goals: &mut Vec<Term>,
+    ) -> Result<bool, String> {
+        match rest {
+            [Expr::List(alts)] if !alts.is_empty() => {
+                let mut branches = Vec::new();
+                for alt in alts.iter() {
+                    let tv = self.fresh();
+                    let mut alt_goals = Vec::new();
+                    self.body(alt, &tv, &mut alt_goals)?;
+                    let call = self.lift(conjunction(alt_goals));
+                    branches.push(Term::Compound("p".into(), vec![tv, call]));
+                }
+                goals.push(Term::Compound(
+                    "hyperpose_".into(),
+                    vec![Term::List(branches), out.clone()],
+                ));
+                Ok(true)
+            }
+            _ => self.b_superpose(h, rest, out, goals),
+        }
+    }
+
+    fn b_collapse(
+        &mut self,
+        _h: &str,
+        rest: &[Expr],
+        out: &Term,
+        goals: &mut Vec<Term>,
+    ) -> Result<bool, String> {
+        match rest {
+            [e] => {
+                let tv = self.fresh();
+                let mut inner = Vec::new();
+                self.body(e, &tv, &mut inner)?;
+                let call = self.lift(conjunction(inner));
+                goals.push(Term::Compound(
+                    "findall".into(),
+                    vec![tv, call, out.clone()],
+                ));
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// `(= a b)` as an expression: unify the evaluated sides, answer `True` or `False`.
+    fn b_eq(
+        &mut self,
+        _h: &str,
+        rest: &[Expr],
+        out: &Term,
+        goals: &mut Vec<Term>,
+    ) -> Result<bool, String> {
+        let [a, b] = rest else {
+            return Ok(false);
+        };
+        let (av, bv) = (self.fresh(), self.fresh());
+        self.body(a, &av, goals)?;
+        self.body(b, &bv, goals)?;
+        goals.push(if_then_else(
+            Term::Compound("metta_unify_".into(), vec![av, bv]),
+            unify(out.clone(), atom("True")),
+            unify(out.clone(), atom("False")),
+        ));
+        Ok(true)
+    }
+
+    /// `(#+ a b)`: relational addition through library(clpz).
+    fn b_clp(
+        &mut self,
+        _h: &str,
+        rest: &[Expr],
+        out: &Term,
+        goals: &mut Vec<Term>,
+    ) -> Result<bool, String> {
+        let [a, b] = rest else {
+            return Ok(false);
+        };
+        let (av, bv) = (self.fresh(), self.fresh());
+        self.body(a, &av, goals)?;
+        self.body(b, &bv, goals)?;
+        goals.push(Term::Compound(
+            "#=".into(),
+            vec![out.clone(), Term::Compound("+".into(), vec![av, bv])],
+        ));
+        Ok(true)
+    }
+
+    /// `(translatePredicate (is X E))` / `(translatePredicate (+ A B C))`: run the arithmetic goal, bind, return `()`.
+    fn b_translate_predicate(
+        &mut self,
+        _h: &str,
+        rest: &[Expr],
+        out: &Term,
+        goals: &mut Vec<Term>,
+    ) -> Result<bool, String> {
+        let [Expr::List(items)] = rest else {
+            return Ok(false);
+        };
+        let Some(Expr::Symbol(op)) = items.first() else {
+            return Ok(false);
+        };
+        let mut vals = Vec::new();
+        for a in &items[1..] {
+            let t = self.fresh();
+            self.body(a, &t, goals)?;
+            vals.push(t);
+        }
+        let bin = |o: &str, a: &Term, b: &Term| Term::Compound(o.into(), vec![a.clone(), b.clone()]);
+        let goal = match (op.as_str(), vals.as_slice()) {
+            ("is", [x, e]) => unify(x.clone(), e.clone()),
+            ("+" | "-" | "*", [a, b, c]) => {
+                let an = self.num_operand(a.clone(), goals);
+                let bn = self.num_operand(b.clone(), goals);
+                Term::Compound("is".into(), vec![c.clone(), bin(op, &an, &bn)])
+            }
+            _ => return Ok(false),
+        };
+        goals.push(goal);
+        goals.push(unify(out.clone(), Term::List(Vec::new())));
+        Ok(true)
+    }
+
+    /// `(progn a b ..)` returns the last result, `(prog1 a b ..)` the first; all run in order.
+    fn b_progn(
+        &mut self,
+        h: &str,
+        rest: &[Expr],
+        out: &Term,
+        goals: &mut Vec<Term>,
+    ) -> Result<bool, String> {
+        if rest.is_empty() {
+            return Ok(false);
+        }
+        let keep = if h == "prog1" { 0 } else { rest.len() - 1 };
+        for (i, e) in rest.iter().enumerate() {
+            if i == keep {
+                self.body(e, out, goals)?;
+            } else {
+                let tmp = self.fresh();
+                self.body(e, &tmp, goals)?;
+            }
+        }
+        Ok(true)
+    }
+
+    fn b_once(
+        &mut self,
+        _h: &str,
+        rest: &[Expr],
+        out: &Term,
+        goals: &mut Vec<Term>,
+    ) -> Result<bool, String> {
+        match rest {
+            [e] => {
+                let mut inner = Vec::new();
+                self.body(e, out, &mut inner)?;
+                goals.push(Term::Compound("once".into(), vec![conjunction(inner)]));
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// `(foldall f gen init)` and `(forall gen pred)`: collect every result of `gen`, then fold or test.
+    fn b_foldall(
+        &mut self,
+        h: &str,
+        rest: &[Expr],
+        out: &Term,
+        goals: &mut Vec<Term>,
+    ) -> Result<bool, String> {
+        let (generator, other, init) = match (h, rest) {
+            ("foldall", [f, generator, init]) => (generator, f, Some(init)),
+            ("forall", [generator, p]) => (generator, p, None),
+            _ => return Ok(false),
+        };
+        let (tv, all, fv) = (self.fresh(), self.fresh(), self.fresh());
+        let mut inner = Vec::new();
+        self.body(generator, &tv, &mut inner)?;
+        goals.push(Term::Compound(
+            "findall".into(),
+            vec![tv, conjunction(inner), all.clone()],
+        ));
+        self.body(other, &fv, goals)?;
+        if let Some(init) = init {
+            let iv = self.fresh();
+            self.body(init, &iv, goals)?;
+            goals.push(Term::Compound(
+                "foldall_".into(),
+                vec![fv, all, iv, out.clone()],
+            ));
+        } else {
+            goals.push(Term::Compound("forall_".into(), vec![fv, all, out.clone()]));
+        }
+        Ok(true)
+    }
+
+    /// `(cut)` prunes the choice points of the enclosing clause and returns `()`.
+    fn b_cut(
+        &mut self,
+        _h: &str,
+        rest: &[Expr],
+        out: &Term,
+        goals: &mut Vec<Term>,
+    ) -> Result<bool, String> {
+        if !rest.is_empty() {
+            return Ok(false);
+        }
+        goals.push(Term::Atom("!".into()));
+        goals.push(unify(out.clone(), Term::List(Vec::new())));
+        Ok(true)
+    }
+
+    /// `(|-> (params) body)` is data: the body keeps its calls until the lambda is applied.
+    fn b_lambda(
+        &mut self,
+        h: &str,
+        rest: &[Expr],
+        out: &Term,
+        goals: &mut Vec<Term>,
+    ) -> Result<bool, String> {
+        let [params, body] = rest else {
+            return Ok(false);
+        };
+        let was = std::mem::replace(&mut self.quoting, true);
+        let lowered = self
+            .pattern(params)
+            .and_then(|p| self.pattern(body).map(|b| (p, b)));
+        self.quoting = was;
+        let (p, b) = lowered?;
+        goals.push(unify(
+            out.clone(),
+            Term::List(vec![Term::Atom(h.to_string()), p, b]),
+        ));
+        Ok(true)
+    }
+
+    fn b_quote(
+        &mut self,
+        _h: &str,
+        rest: &[Expr],
+        out: &Term,
+        goals: &mut Vec<Term>,
+    ) -> Result<bool, String> {
+        match rest {
+            [x] => {
+                let was = std::mem::replace(&mut self.quoting, true);
+                let p = self.pattern(x);
+                self.quoting = was;
+                goals.push(unify(out.clone(), p?));
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Lowers `e` as quoted data: calls inside it stay data.
+    fn quoted(&mut self, e: &Expr) -> Result<Term, String> {
+        let was = std::mem::replace(&mut self.quoting, true);
+        let p = self.pattern(e);
+        self.quoting = was;
+        p
+    }
+
+    /// Lowers a top-level fact to a data term.
+    ///
+    /// # Errors
+    /// Returns a message when the fact cannot be lowered.
+    pub fn fact(&mut self, e: &Expr) -> Result<Term, String> {
+        self.quoted(e)
+    }
+
+    /// Goals that bind the numbers of the last `fact` (floats cannot be written as terms).
+    pub fn take_deferred(&mut self) -> Vec<Term> {
+        let mut out = Vec::new();
+        self.drain_deferred(&mut out);
+        out
+    }
+
+    fn drain_deferred(&mut self, goals: &mut Vec<Term>) {
+        goals.append(&mut self.deferred_nums);
+        goals.append(&mut self.deferred);
+    }
+
+    /// `(match space pattern template)`: every stored atom unifying with `pattern`.
+    fn b_match(
+        &mut self,
+        _h: &str,
+        rest: &[Expr],
+        out: &Term,
+        goals: &mut Vec<Term>,
+    ) -> Result<bool, String> {
+        let [space, pat, tmpl] = rest else {
+            return Ok(false);
+        };
+        let sv = self.fresh();
+        self.body(space, &sv, goals)?;
+        if let Expr::List(items) = pat
+            && let Some(Expr::Symbol(head)) = items.first()
+            && head == ","
+        {
+            let mut patterns = Vec::with_capacity(items.len() - 1);
+            for part in &items[1..] {
+                patterns.push(self.quoted(part)?);
+                self.drain_deferred(goals);
+            }
+            goals.push(Term::compound(
+                "space_match_all_",
+                [sv, Term::List(patterns)],
+            ));
+        } else {
+            let pattern = self.quoted(pat)?;
+            self.drain_deferred(goals);
+            goals.push(Term::compound("space_match_", [sv, pattern]));
+        }
+        self.body(tmpl, out, goals)?;
+        Ok(true)
+    }
+
+    /// `(add-atom space atom)` and `(remove-atom space atom)`: the atom is data.
+    fn b_space_pat(
+        &mut self,
+        h: &str,
+        rest: &[Expr],
+        out: &Term,
+        goals: &mut Vec<Term>,
+    ) -> Result<bool, String> {
+        let [space, atom_e] = rest else {
+            return Ok(false);
+        };
+        let sv = self.fresh();
+        self.body(space, &sv, goals)?;
+        let a = self.quoted(atom_e)?;
+        self.drain_deferred(goals);
+        let name = format!("space_{}_", h.trim_end_matches("-atom"));
+        goals.push(Term::Compound(name, vec![sv, a, out.clone()]));
+        Ok(true)
+    }
+
+    /// `(get-atoms space)`: each stored atom.
+    fn b_space_atoms(
+        &mut self,
+        _h: &str,
+        rest: &[Expr],
+        out: &Term,
+        goals: &mut Vec<Term>,
+    ) -> Result<bool, String> {
+        let [space] = rest else { return Ok(false) };
+        let sv = self.fresh();
+        self.body(space, &sv, goals)?;
+        goals.push(Term::Compound("space_atoms_".into(), vec![sv, out.clone()]));
+        Ok(true)
+    }
+
+    /// `(new-space)`: a fresh space name.
+    fn b_new_space(
+        &mut self,
+        _h: &str,
+        rest: &[Expr],
+        out: &Term,
+        goals: &mut Vec<Term>,
+    ) -> Result<bool, String> {
+        if !rest.is_empty() {
+            return Ok(false);
+        }
+        goals.push(Term::Compound("new_space_".into(), vec![out.clone()]));
+        Ok(true)
+    }
+
+    /// `(bind! name value)`: the name is not evaluated.
+    fn b_bind(
+        &mut self,
+        _h: &str,
+        rest: &[Expr],
+        out: &Term,
+        goals: &mut Vec<Term>,
+    ) -> Result<bool, String> {
+        let [name, value] = rest else {
+            return Ok(false);
+        };
+        let n = self.quoted(name)?;
+        let v = self.fresh();
+        self.body(value, &v, goals)?;
+        goals.push(Term::Compound("bind_".into(), vec![n, v, out.clone()]));
+        Ok(true)
+    }
+
+    fn b_append(
+        &mut self,
+        _h: &str,
+        rest: &[Expr],
+        out: &Term,
+        goals: &mut Vec<Term>,
+    ) -> Result<bool, String> {
+        match rest {
+            [a, b] => {
+                let (av, bv) = (self.fresh(), self.fresh());
+                self.body(a, &av, goals)?;
+                self.body(b, &bv, goals)?;
+                goals.push(Term::Compound("append".into(), vec![av, bv, out.clone()]));
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn b_empty(
+        &mut self,
+        _h: &str,
+        rest: &[Expr],
+        _out: &Term,
+        goals: &mut Vec<Term>,
+    ) -> Result<bool, String> {
+        match rest {
+            [] => {
+                goals.push(atom("fail"));
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
 }
 
 fn unify(a: Term, b: Term) -> Term {
