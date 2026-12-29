@@ -1,8 +1,12 @@
 % Command-line argument helpers for MeTTa scripts.
 
 get_cmdline_args(Args) :-
-    current_prolog_flag(argv, RawArgs),
-    ( RawArgs = [_File|Rest] -> Args = Rest ; Args = [] ).
+    (   catch(current_prolog_flag(argv, RawArgs),
+              error(domain_error(prolog_flag, argv), _),
+              fail)
+    ->  ( RawArgs = [_File|Rest] -> Args = Rest ; Args = [] )
+    ;   os:argv(Args)
+    ).
 
 get_cmdline_arg(Index, Arg) :-
     get_cmdline_args(Args),
