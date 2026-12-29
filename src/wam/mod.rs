@@ -106,8 +106,14 @@ impl Wam {
         let forms = parse_forms(src)?;
         let mut import_targets = Vec::new();
         for form in &forms {
-            let (TopForm::Runnable(e) | TopForm::Definition(e)) = form;
-            collect_metta_imports(e, &mut import_targets);
+            match form {
+                TopForm::Runnable(e) => collect_metta_imports(e, &mut import_targets),
+                TopForm::Definition(e) => {
+                    if let Some(body) = definition_body(e) {
+                        collect_metta_imports(body, &mut import_targets);
+                    }
+                }
+            }
         }
         self.preload_imports(&import_targets, current_dir)?;
         for form in &forms {
@@ -118,12 +124,18 @@ impl Wam {
                         "import_prolog_function",
                         &mut self.imported_prolog_funcs,
                     );
-                    self.dynamic_prolog_imports |= has_nonliteral_import_prolog_function(e);
+                    self.dynamic_prolog_imports |= has_import_prolog_function(e, true);
                     collect_literal_op_names(e, "add-translator-rule!", &mut self.translator_rules);
                 }
                 TopForm::Definition(e) => {
-                    self.dynamic_prolog_imports |= has_nonliteral_import_prolog_function(e);
-                    collect_literal_op_names(e, "add-translator-rule!", &mut self.translator_rules);
+                    if let Some(body) = definition_body(e) {
+                        self.dynamic_prolog_imports |= has_import_prolog_function(body, false);
+                        collect_literal_op_names(
+                            body,
+                            "add-translator-rule!",
+                            &mut self.translator_rules,
+                        );
+                    }
                 }
             }
         }
@@ -329,7 +341,7 @@ impl Wam {
         collect_metta_imports(e, &mut import_targets);
         self.preload_imports(&import_targets, Path::new("."))?;
         collect_literal_op_names(e, "import_prolog_function", &mut self.imported_prolog_funcs);
-        self.dynamic_prolog_imports |= has_nonliteral_import_prolog_function(e);
+        self.dynamic_prolog_imports |= has_import_prolog_function(e, true);
         collect_literal_op_names(e, "add-translator-rule!", &mut self.translator_rules);
         self.queries += 1;
         let name = format!("$q{}", self.queries);
@@ -502,30 +514,61 @@ fn collect_dynamic(e: &Expr, out: &mut Vec<(String, usize)>) {
 /// Recursively loads literal `(import! &self (library NAME))` and `.metta` file targets
 /// before compiling the caller forms, deduping canonicalized paths to stop cycles and repeats.
 impl Wam {
+    fn resolve_import_candidate(target: &MettaImportTarget, current_dir: &Path) -> PathBuf {
+        match target {
+            MettaImportTarget::Library(name) => {
+                let filename = if name.ends_with(".metta") {
+                    name.clone()
+                } else {
+                    format!("{name}.metta")
+                };
+                let mut bases = vec![PathBuf::from("lib")];
+                if current_dir != Path::new(".") {
+                    bases.push(current_dir.join("lib"));
+                    bases.push(current_dir.join("../lib"));
+                }
+                for base in &bases {
+                    let candidate = base.join(&filename);
+                    if candidate.is_file() {
+                        return candidate;
+                    }
+                }
+                PathBuf::from("lib").join(filename)
+            }
+            MettaImportTarget::File(path) => {
+                let mut bases = vec![PathBuf::from(".")];
+                if current_dir != Path::new(".") {
+                    bases.push(current_dir.to_path_buf());
+                }
+                let with_ext = (!path.ends_with(".metta")).then(|| format!("{path}.metta"));
+                for base in &bases {
+                    let direct = base.join(path);
+                    if direct.is_file() {
+                        return direct;
+                    }
+                    if let Some(ref ext_path) = with_ext {
+                        let candidate = base.join(ext_path);
+                        if candidate.is_file() {
+                            return candidate;
+                        }
+                    }
+                }
+                if let Some(ext_path) = with_ext {
+                    PathBuf::from(ext_path)
+                } else {
+                    PathBuf::from(path)
+                }
+            }
+        }
+    }
+
     fn preload_imports(
         &mut self,
         targets: &[MettaImportTarget],
         current_dir: &Path,
     ) -> Result<(), WamError> {
         for target in targets {
-            let candidate = match target {
-                MettaImportTarget::Library(name) => {
-                    let filename = if name.ends_with(".metta") {
-                        name.clone()
-                    } else {
-                        format!("{name}.metta")
-                    };
-                    PathBuf::from("lib").join(filename)
-                }
-                MettaImportTarget::File(path) => {
-                    let cwd_path = PathBuf::from(path);
-                    if cwd_path.exists() || current_dir == Path::new(".") {
-                        cwd_path
-                    } else {
-                        current_dir.join(path)
-                    }
-                }
-            };
+            let candidate = Self::resolve_import_candidate(target, current_dir);
             let canonical = std::fs::canonicalize(&candidate).map_err(|e| {
                 WamError(format!(
                     "import!: cannot find '{}': {e}",
@@ -535,39 +578,118 @@ impl Wam {
             if !self.imported_paths.insert(canonical.clone()) {
                 continue;
             }
-            let imported_src = std::fs::read_to_string(&canonical).map_err(|e| {
-                WamError(format!(
-                    "import!: cannot read '{}': {e}",
-                    canonical.display()
-                ))
-            })?;
-            let nested_dir = canonical.parent().unwrap_or(Path::new("."));
-            self.load_from_dir(&imported_src, nested_dir)?;
+            let result = (|| -> Result<(), WamError> {
+                let imported_src = std::fs::read_to_string(&canonical).map_err(|e| {
+                    WamError(format!(
+                        "import!: cannot read '{}': {e}",
+                        canonical.display()
+                    ))
+                })?;
+                let nested_dir = canonical.parent().unwrap_or(Path::new("."));
+                self.load_from_dir(&imported_src, nested_dir)
+            })();
+            if let Err(e) = result {
+                self.imported_paths.remove(&canonical);
+                return Err(e);
+            }
         }
         Ok(())
     }
 }
 
-/// Finds literal `(import! &self Target)` MeTTa file/library targets inside `e`.
+/// Returns the body of a compiled equation `(= (name args..) body)`.
+fn definition_body(e: &Expr) -> Option<&Expr> {
+    let Expr::List(parts) = e else { return None };
+    let [Expr::Symbol(eq), Expr::List(_head), body] = &parts[..] else {
+        return None;
+    };
+    (eq == "=").then_some(body)
+}
+
+/// Visits sub-expressions in evaluation position, skipping quoted/pattern/data payloads.
+fn visit_eval_exprs<F: FnMut(&Expr)>(e: &Expr, f: &mut F) {
+    let Expr::List(items) = e else {
+        return;
+    };
+    f(e);
+    if let Some((Expr::Symbol(op), rest)) = items.split_first() {
+        match (op.as_str(), rest) {
+            ("quote" | "Predicate", [_]) => return,
+            ("add-atom" | "remove-atom", [space, _atom]) => {
+                visit_eval_exprs(space, f);
+                return;
+            }
+            ("bind!", [_name, val]) => {
+                visit_eval_exprs(val, f);
+                return;
+            }
+            ("match", [space, _pat, tmpl]) => {
+                visit_eval_exprs(space, f);
+                visit_eval_exprs(tmpl, f);
+                return;
+            }
+            ("let", [_pat, val, body]) => {
+                visit_eval_exprs(val, f);
+                visit_eval_exprs(body, f);
+                return;
+            }
+            ("let*", [Expr::List(bindings), body]) => {
+                for binding in bindings.iter() {
+                    if let Expr::List(pair) = binding
+                        && let [_pat, val] = &pair[..]
+                    {
+                        visit_eval_exprs(val, f);
+                    } else {
+                        visit_eval_exprs(binding, f);
+                    }
+                }
+                visit_eval_exprs(body, f);
+                return;
+            }
+            ("case", [scrut, Expr::List(arms)]) => {
+                visit_eval_exprs(scrut, f);
+                for arm in arms.iter() {
+                    if let Expr::List(pair) = arm
+                        && let [_pat, res] = &pair[..]
+                    {
+                        visit_eval_exprs(res, f);
+                    } else {
+                        visit_eval_exprs(arm, f);
+                    }
+                }
+                return;
+            }
+            ("|->", [_params, body]) => {
+                visit_eval_exprs(body, f);
+                return;
+            }
+            _ => {}
+        }
+    }
+    for item in items.iter() {
+        visit_eval_exprs(item, f);
+    }
+}
+
+/// Finds literal `(import! &self Target)` MeTTa file/library targets in evaluation positions.
 fn collect_metta_imports(e: &Expr, out: &mut Vec<MettaImportTarget>) {
-    if let Expr::List(items) = e {
-        if let [Expr::Symbol(op), Expr::Symbol(space), target] = &items[..]
+    visit_eval_exprs(e, &mut |node| {
+        if let Expr::List(items) = node
+            && let [Expr::Symbol(op), Expr::Symbol(space), target] = &items[..]
             && op == "import!"
             && space == "&self"
             && let Some(parsed) = parse_metta_import_target(target)
         {
             out.push(parsed);
         }
-        for item in items.iter() {
-            collect_metta_imports(item, out);
-        }
-    }
+    });
 }
 
-/// Finds literal `(op_name NAME)` requests anywhere inside `e`.
+/// Finds literal `(op_name NAME)` requests in evaluation positions.
 fn collect_literal_op_names(e: &Expr, op_name: &str, out: &mut HashSet<String>) {
-    if let Expr::List(items) = e {
-        if let [Expr::Symbol(op), arg] = &items[..]
+    visit_eval_exprs(e, &mut |node| {
+        if let Expr::List(items) = node
+            && let [Expr::Symbol(op), arg] = &items[..]
             && op == op_name
         {
             match arg {
@@ -580,25 +702,27 @@ fn collect_literal_op_names(e: &Expr, op_name: &str, out: &mut HashSet<String>) 
                 _ => {}
             }
         }
-        for item in items.iter() {
-            collect_literal_op_names(item, op_name, out);
-        }
-    }
+    });
 }
 
-/// True if `e` contains `(import_prolog_function arg)` with a nonliteral `$var` or expr arg.
-fn has_nonliteral_import_prolog_function(e: &Expr) -> bool {
-    let Expr::List(items) = e else {
-        return false;
-    };
-    if let [Expr::Symbol(op), arg] = &items[..]
-        && op == "import_prolog_function"
-        && !matches!(arg, Expr::Symbol(name) if !name.starts_with('$'))
-        && !matches!(arg, Expr::Str(_))
-    {
-        return true;
-    }
-    items.iter().any(has_nonliteral_import_prolog_function)
+/// True if `e` contains `(import_prolog_function arg)` in evaluation position
+/// (restricted to nonliteral `$var`/expr args when `nonliteral_only` is true).
+fn has_import_prolog_function(e: &Expr, nonliteral_only: bool) -> bool {
+    let mut found = false;
+    visit_eval_exprs(e, &mut |node| {
+        if !found
+            && let Expr::List(items) = node
+            && let [Expr::Symbol(op), arg] = &items[..]
+            && op == "import_prolog_function"
+        {
+            let is_literal = matches!(arg, Expr::Symbol(name) if !name.starts_with('$'))
+                || matches!(arg, Expr::Str(_));
+            if !nonliteral_only || !is_literal {
+                found = true;
+            }
+        }
+    });
+    found
 }
 
 /// True for `(= ..)` forms. Other top-level forms (types, facts) are handled by later tickets.

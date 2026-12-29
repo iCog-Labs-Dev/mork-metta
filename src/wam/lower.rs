@@ -46,6 +46,8 @@ pub struct Lowerer<'d> {
     aux: Vec<Term>,
     /// True while lowering quoted data: patterns are not evaluated.
     quoting: bool,
+    /// True while quoting Prolog terms so lowercase `true`/`false` are not rewritten to `True`/`False`.
+    preserve_bools: bool,
     /// Per function, which argument positions are typed `Atom` or `Expression` (passed unevaluated).
     sigs: Option<&'d Sigs>,
     /// Parameters of the rule being lowered that hold unevaluated atoms.
@@ -211,20 +213,32 @@ pub(super) enum MettaImportTarget {
 pub(super) fn parse_metta_import_target(target: &Expr) -> Option<MettaImportTarget> {
     match target {
         Expr::List(items) => match &items[..] {
-            [Expr::Symbol(h), Expr::Symbol(name)] if h == "library" && !name.starts_with('$') => {
+            [Expr::Symbol(h), Expr::Symbol(name)]
+                if h == "library" && !name.starts_with('$') && is_metta_import_name(name) =>
+            {
                 Some(MettaImportTarget::Library(name.clone()))
             }
-            [Expr::Symbol(h), Expr::Str(name)] if h == "library" => {
+            [Expr::Symbol(h), Expr::Str(name)] if h == "library" && is_metta_import_name(name) => {
                 Some(MettaImportTarget::Library(name.clone()))
             }
             _ => None,
         },
-        Expr::Symbol(path) if !path.starts_with('$') && path.ends_with(".metta") => {
+        Expr::Symbol(path) if !path.starts_with('$') && is_metta_import_name(path) => {
             Some(MettaImportTarget::File(path.clone()))
         }
-        Expr::Str(path) if path.ends_with(".metta") => Some(MettaImportTarget::File(path.clone())),
+        Expr::Str(path) if is_metta_import_name(path) => {
+            Some(MettaImportTarget::File(path.clone()))
+        }
         _ => None,
     }
+}
+
+fn is_metta_import_name(name: &str) -> bool {
+    !name.is_empty()
+        && match std::path::Path::new(name).extension() {
+            None => true,
+            Some(ext) => ext.to_str() == Some("metta"),
+        }
 }
 
 impl<'d> Lowerer<'d> {
@@ -238,6 +252,7 @@ impl<'d> Lowerer<'d> {
             deferred_nums: Vec::new(),
             aux: Vec::new(),
             quoting: false,
+            preserve_bools: false,
             sigs: None,
             atom_vars: Vec::new(),
             num_vars: Vec::new(),
@@ -316,8 +331,8 @@ impl<'d> Lowerer<'d> {
             Expr::Symbol(s) => match s.strip_prefix('$') {
                 Some(name) => Ok(Term::Var(format!("V_{name}"))),
                 None => Ok(Term::Atom(match s.as_str() {
-                    "true" => "True".into(),
-                    "false" => "False".into(),
+                    "true" if !self.preserve_bools => "True".into(),
+                    "false" if !self.preserve_bools => "False".into(),
                     _ => s.clone(),
                 })),
             },
@@ -459,18 +474,24 @@ impl<'d> Lowerer<'d> {
             } else if self.allow_dynamic_imports {
                 let had_arg_goals = goals.len() > args_start;
                 if had_arg_goals {
-                    // Unify the constructor before arg evaluation unless dynamically imported,
-                    // preserving recursion pruning (e.g. inverted `plus`).
+                    // Snapshot import status before arg evaluation so a dynamically executed
+                    // import inside an argument cannot contradict the constructor unification.
+                    let status = self.fresh();
                     goals.insert(
                         args_start,
                         Term::Compound(
                             "prolog_unify_if_data_".into(),
-                            vec![Term::Atom(h.clone()), Term::List(args.clone()), out.clone()],
+                            vec![
+                                Term::Atom(h.clone()),
+                                Term::List(args.clone()),
+                                out.clone(),
+                                status.clone(),
+                            ],
                         ),
                     );
                     goals.push(Term::Compound(
                         "prolog_call_if_imported_".into(),
-                        vec![Term::Atom(h.clone()), Term::List(args), out.clone()],
+                        vec![Term::Atom(h.clone()), Term::List(args), out.clone(), status],
                     ));
                 } else {
                     goals.push(Term::Compound(
@@ -1442,43 +1463,54 @@ impl<'d> Lowerer<'d> {
         out: &Term,
         goals: &mut Vec<Term>,
     ) -> Result<bool, String> {
-        let [goal_expr @ Expr::List(items)] = rest else {
+        let [goal_expr] = rest else {
             return Ok(false);
         };
-        let Some(Expr::Symbol(op)) = items.first() else {
-            return Ok(false);
-        };
-        if op.starts_with('$') {
-            return Ok(false);
-        }
-        let is_arith = matches!(
-            (op.as_str(), items.len() - 1),
-            ("is", 2) | ("+" | "-" | "*", 3)
-        );
-        if is_arith {
-            let mut vals = Vec::new();
-            for a in &items[1..] {
-                let t = self.fresh();
-                self.body(a, &t, goals)?;
-                vals.push(t);
-            }
-            let bin =
-                |o: &str, a: &Term, b: &Term| Term::Compound(o.into(), vec![a.clone(), b.clone()]);
-            let goal = match (op.as_str(), vals.as_slice()) {
-                ("is", [x, e]) => unify(x.clone(), e.clone()),
-                ("+" | "-" | "*", [a, b, c]) => {
-                    let an = self.num_operand(a.clone(), goals);
-                    let bn = self.num_operand(b.clone(), goals);
-                    Term::Compound("is".into(), vec![c.clone(), bin(op, &an, &bn)])
+        let quoted_goal = match goal_expr {
+            Expr::Symbol(s) => match s.strip_prefix('$') {
+                Some(name) => Term::Var(format!("V_{name}")),
+                None => atom(s),
+            },
+            Expr::List(items) => {
+                let Some(Expr::Symbol(op)) = items.first() else {
+                    return Ok(false);
+                };
+                if op.starts_with('$') {
+                    return Ok(false);
                 }
-                _ => unreachable!("guarded by is_arith"),
-            };
-            goals.push(goal);
-            goals.push(unify(out.clone(), Term::List(Vec::new())));
-            return Ok(true);
-        }
-        let quoted_goal = self.quoted(goal_expr)?;
-        self.drain_deferred(goals);
+                let is_arith = matches!(
+                    (op.as_str(), items.len() - 1),
+                    ("is", 2) | ("+" | "-" | "*", 3)
+                );
+                if is_arith {
+                    let mut vals = Vec::new();
+                    for a in &items[1..] {
+                        let t = self.fresh();
+                        self.body(a, &t, goals)?;
+                        vals.push(t);
+                    }
+                    let bin = |o: &str, a: &Term, b: &Term| {
+                        Term::Compound(o.into(), vec![a.clone(), b.clone()])
+                    };
+                    let goal = match (op.as_str(), vals.as_slice()) {
+                        ("is", [x, e]) => unify(x.clone(), e.clone()),
+                        ("+" | "-" | "*", [a, b, c]) => {
+                            let an = self.num_operand(a.clone(), goals);
+                            let bn = self.num_operand(b.clone(), goals);
+                            Term::Compound("is".into(), vec![c.clone(), bin(op, &an, &bn)])
+                        }
+                        _ => unreachable!("guarded by is_arith"),
+                    };
+                    goals.push(goal);
+                    goals.push(unify(out.clone(), Term::List(Vec::new())));
+                    return Ok(true);
+                }
+                let quoted = self.quoted_prolog(goal_expr)?;
+                self.drain_deferred(goals);
+                quoted
+            }
+            _ => return Ok(false),
+        };
         goals.push(Term::Compound(
             "translate_predicate_p".into(),
             vec![quoted_goal, out.clone()],
@@ -1499,9 +1531,12 @@ impl<'d> Lowerer<'d> {
             return Ok(false);
         };
         let name_term = if eval_arg {
-            self.operand(arg, goals)?.0
+            match arg {
+                Expr::Symbol(s) if !s.starts_with('$') => atom(s),
+                _ => self.operand(arg, goals)?.0,
+            }
         } else {
-            let quoted = self.quoted(arg)?;
+            let quoted = self.quoted_prolog(arg)?;
             self.drain_deferred(goals);
             quoted
         };
@@ -1571,7 +1606,7 @@ impl<'d> Lowerer<'d> {
         let [arg] = rest else {
             return Ok(false);
         };
-        let inner = self.quoted(arg)?;
+        let inner = self.quoted_prolog(arg)?;
         self.drain_deferred(goals);
         goals.push(unify(
             out.clone(),
@@ -1596,35 +1631,49 @@ impl<'d> Lowerer<'d> {
             _ => {
                 let gv = self.fresh();
                 let eval_arg = match arg {
-                    Expr::List(items) => matches!(
-                        items.first(),
-                        Some(Expr::Symbol(h))
-                            if matches!(
-                                h.as_str(),
-                                "Predicate"
-                                    | "quote"
-                                    | "if"
-                                    | "let"
-                                    | "let*"
-                                    | "case"
-                                    | "progn"
-                                    | "prog1"
-                                    | "superpose"
-                                    | "hyperpose"
-                                    | "once"
-                                    | "collapse"
-                                    | "eval"
-                                    | "call"
-                                    | "reduce"
-                                    | "chain"
-                            ) || self.defs.contains_key(h)
-                    ),
+                    Expr::List(items) => match items.first() {
+                        Some(Expr::Symbol(h)) => {
+                            h.starts_with('$')
+                                || matches!(
+                                    h.as_str(),
+                                    "Predicate"
+                                        | "quote"
+                                        | "if"
+                                        | "let"
+                                        | "let*"
+                                        | "case"
+                                        | "progn"
+                                        | "prog1"
+                                        | "superpose"
+                                        | "hyperpose"
+                                        | "once"
+                                        | "collapse"
+                                        | "eval"
+                                        | "call"
+                                        | "reduce"
+                                        | "chain"
+                                        | "match"
+                                        | "get-atoms"
+                                        | "get-state"
+                                        | "cons-atom"
+                                        | "car-atom"
+                                        | "cdr-atom"
+                                        | "index-atom"
+                                        | "first-from-pair"
+                                        | "second-from-pair"
+                                )
+                                || self.defs.contains_key(h)
+                                || self.translator_rules.is_some_and(|set| set.contains(h))
+                        }
+                        Some(Expr::List(_)) => true,
+                        _ => false,
+                    },
                     _ => true,
                 };
                 if eval_arg {
                     self.body(arg, &gv, goals)?;
                 } else {
-                    let q = self.quoted(arg)?;
+                    let q = self.quoted_prolog(arg)?;
                     self.drain_deferred(goals);
                     goals.push(unify(gv.clone(), q));
                 }
@@ -1777,6 +1826,16 @@ impl<'d> Lowerer<'d> {
         p
     }
 
+    /// Lowers `e` as quoted Prolog data: calls stay data and `true`/`false` keep lowercase.
+    fn quoted_prolog(&mut self, e: &Expr) -> Result<Term, String> {
+        let was_quoting = std::mem::replace(&mut self.quoting, true);
+        let was_preserve = std::mem::replace(&mut self.preserve_bools, true);
+        let p = self.pattern(e);
+        self.quoting = was_quoting;
+        self.preserve_bools = was_preserve;
+        p
+    }
+
     /// Lowers a top-level fact to a data term.
     ///
     /// # Errors
@@ -1822,6 +1881,7 @@ impl<'d> Lowerer<'d> {
                 None => true,
                 Some((Expr::Symbol(h), args)) => {
                     !h.starts_with('$')
+                        && !self.allow_dynamic_imports
                         && !self.defs.contains_key(h)
                         && !self.imported.is_some_and(|set| set.contains(h))
                         && !self.translator_rules.is_some_and(|set| set.contains(h))

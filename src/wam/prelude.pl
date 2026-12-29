@@ -163,13 +163,14 @@ apply_p(L, L).
 rt_special_(quote). rt_special_(if). rt_special_(let). rt_special_(chain).
 rt_special_(superpose). rt_special_(collapse). rt_special_(empty). rt_special_('|->').
 rt_special_('Predicate').
+rt_special_(translatePredicate).
 
 rt_value_('+'). rt_value_('-'). rt_value_('*'). rt_value_('/'). rt_value_('%').
 rt_value_('<'). rt_value_('>'). rt_value_('<='). rt_value_('>='). rt_value_('==').
 rt_value_(and). rt_value_(or). rt_value_(not). rt_value_(min). rt_value_(max).
 rt_value_(callPredicate). rt_value_(succeedsPredicate).
 rt_value_(assertzPredicate). rt_value_(retractPredicate).
-rt_value_(translatePredicate). rt_value_(import_prolog_function).
+rt_value_(import_prolog_function).
 rt_value_('add-translator-rule!').
 
 rt_('Predicate', [X], ['Predicate', X]).
@@ -477,11 +478,11 @@ prolog_call_or_data_(H, As, O) :-
     prolog_invoke_imported_(H, As, O).
 prolog_call_or_data_(H, As, [H|As]).
 
-prolog_unify_if_data_(H, As, O) :-
-    ( '$imported_prolog'(H) -> true ; O = [H|As] ).
+prolog_unify_if_data_(H, As, O, Status) :-
+    ( '$imported_prolog'(H) -> Status = imported ; O = [H|As], Status = data ).
 
-prolog_call_if_imported_(H, As, O) :-
-    ( '$imported_prolog'(H) -> prolog_invoke_imported_(H, As, O) ; true ).
+prolog_call_if_imported_(H, As, O, Status) :-
+    ( Status == imported -> prolog_invoke_imported_(H, As, O) ; true ).
 
 prolog_invoke_imported_(H, As, O) :-
     append(As, [O], Args),
@@ -582,9 +583,9 @@ prolog_data_term_(['quote', Inner], Ctx, Out) :- !,
     prolog_strip_quote_(Inner, Raw),
     prolog_data_term_(Raw, Ctx, Out).
 prolog_data_term_(['library', Arg], Ctx, library(PArg)) :- !,
-    prolog_data_term_(Arg, Ctx, PArg).
+    ( normalize_name_arg_(Arg, Atom) -> PArg = Atom ; prolog_data_term_(Arg, Ctx, PArg) ).
 prolog_data_term_([Head|Args], Ctx, Out) :-
-    atom(Head), prolog_op_functor_(Head), !,
+    atom(Head), prolog_op_functor_(Head), prolog_op_arity_ok_(Head, Args), !,
     prolog_op_term_(Head, Args, Ctx, Out).
 prolog_data_term_([], _, []) :- !.
 prolog_data_term_([H|T], Ctx, [H1|T1]) :- !,
@@ -632,3 +633,41 @@ prolog_op_functor_('=<').
 prolog_op_functor_('>=').
 prolog_op_functor_('=:=').
 prolog_op_functor_('=\\=').
+
+prolog_op_arity_ok_(',', [_, _|_]).
+prolog_op_arity_ok_(';', [_, _|_]).
+prolog_op_arity_ok_('->', [_, _]).
+prolog_op_arity_ok_('*->', [_, _]).
+prolog_op_arity_ok_('\\+', [_]).
+prolog_op_arity_ok_(not, [_]).
+prolog_op_arity_ok_(':-', [_]).
+prolog_op_arity_ok_(':-', [_, _]).
+prolog_op_arity_ok_('?-', [_]).
+prolog_op_arity_ok_('+', [_]).
+prolog_op_arity_ok_('+', [_, _]).
+prolog_op_arity_ok_('-', [_]).
+prolog_op_arity_ok_('-', [_, _]).
+prolog_op_arity_ok_(abs, [_]).
+prolog_op_arity_ok_(sqrt, [_]).
+prolog_op_arity_ok_(Op, [_, _]) :-
+    prolog_binary_op_functor_(Op).
+
+prolog_binary_op_functor_('*').
+prolog_binary_op_functor_('/').
+prolog_binary_op_functor_('//').
+prolog_binary_op_functor_(mod).
+prolog_binary_op_functor_(rem).
+prolog_binary_op_functor_(min).
+prolog_binary_op_functor_(max).
+prolog_binary_op_functor_('**').
+prolog_binary_op_functor_('^').
+prolog_binary_op_functor_(div).
+prolog_binary_op_functor_(rdiv).
+prolog_binary_op_functor_('=').
+prolog_binary_op_functor_('\\=').
+prolog_binary_op_functor_('<').
+prolog_binary_op_functor_('>').
+prolog_binary_op_functor_('=<').
+prolog_binary_op_functor_('>=').
+prolog_binary_op_functor_('=:=').
+prolog_binary_op_functor_('=\\=').
